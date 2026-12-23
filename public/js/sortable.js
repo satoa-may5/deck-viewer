@@ -42,6 +42,7 @@ function makeSortable(container, { itemSelector, handleSelector = ".drag-handle"
   const DRAG_THRESHOLD = 6;
 
   container.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return; // 右クリック等ではドラッグを始めない
     const handle = e.target.closest(handleSelector);
     if (!handle || !container.contains(handle)) return;
     const dragEl = handle.closest(itemSelector);
@@ -52,11 +53,13 @@ function makeSortable(container, { itemSelector, handleSelector = ".drag-handle"
     const downY = e.clientY;
     let dragging = false;
 
+    let originalOrder = null; // ドラッグ開始時の並び(取り消し・変化なしの判定用)
     let items, dragWidth, dragHeight, virtualLeft, virtualTop, lastX, lastY;
 
     function beginDrag() {
       dragging = true;
       items = [...container.querySelectorAll(itemSelector)];
+      originalOrder = items;
       dragWidth = dragEl.offsetWidth;
       dragHeight = dragEl.offsetHeight;
       virtualLeft = dragEl.offsetLeft;
@@ -149,10 +152,10 @@ function makeSortable(container, { itemSelector, handleSelector = ".drag-handle"
       }
     };
 
-    const onUp = (ev) => {
-      if (ev.pointerId !== pointerId) return;
+    const endDrag = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
       if (!dragging) return;
 
       try {
@@ -164,6 +167,20 @@ function makeSortable(container, { itemSelector, handleSelector = ".drag-handle"
       dragEl.style.transform = "";
       dragEl.style.position = "";
       dragEl.style.zIndex = "";
+    };
+
+    // タッチ操作がスクロールとして扱われた・着信が入った等でブラウザがドラッグを
+    // 打ち切った場合。何もしないと要素が浮いたまま残るので、元の並びに戻して終える。
+    const onCancel = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      endDrag();
+      if (dragging) for (const el of originalOrder) container.appendChild(el);
+    };
+
+    const onUp = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      endDrag();
+      if (!dragging) return;
 
       // A real drag+release still fires a native "click" afterward if the pointer
       // ends up back over the same element (common — the dragged tile follows the
@@ -177,11 +194,14 @@ function makeSortable(container, { itemSelector, handleSelector = ".drag-handle"
       dragEl.addEventListener("click", suppressClick, { capture: true, once: true });
       setTimeout(() => dragEl.removeEventListener("click", suppressClick, { capture: true }), 0);
 
-      const order = [...container.querySelectorAll(itemSelector)].map((el) => el.dataset.id);
-      onReorder(order);
+      const finalOrder = [...container.querySelectorAll(itemSelector)];
+      // 元の位置に戻して離しただけなら、保存も再描画もいらない。
+      if (finalOrder.every((el, i) => el === originalOrder[i])) return;
+      onReorder(finalOrder.map((el) => el.dataset.id));
     };
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
   });
 }

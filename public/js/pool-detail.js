@@ -47,15 +47,6 @@ function displayName(card) {
   return card.name || "(名称未設定)";
 }
 
-// BPは"2000"のような普通の数値のほか"4000+"/"4000-"(以上/以下を表す接尾辞)、
-// カードによっては値自体が無い"-"も入りうる自由入力の文字列。絞り込みのスライダーは
-// 先頭の数値部分だけを見る(接尾辞は表示上そのまま残し、比較には使わない)。
-function parseBpValue(bp) {
-  if (!bp) return null;
-  const m = /^(\d+)/.exec(String(bp).trim());
-  return m ? parseInt(m[1], 10) : null;
-}
-
 // ---- Auto card naming (CARD-001, CARD-002, ...) ----
 
 function computeNextCardNumber(cards) {
@@ -104,29 +95,31 @@ function enterSelectMode() {
   renderCards();
 }
 
-function exitSelectMode() {
+function leaveSelectMode() {
   selectMode = false;
   selectedIds.clear();
   selectModeBtn.hidden = false;
   selectionBar.hidden = true;
   thumbnailModeBtn.hidden = false;
-  renderCards();
 }
 
 selectModeBtn.addEventListener("click", enterSelectMode);
-selectionCancelBtn.addEventListener("click", exitSelectMode);
+selectionCancelBtn.addEventListener("click", () => {
+  leaveSelectMode();
+  renderCards();
+});
 
 selectionDeleteBtn.addEventListener("click", async () => {
   if (selectedIds.size === 0) return;
   if (!(await showConfirm(`選択した${selectedIds.size}件のカードを削除します。よろしいですか?`))) return;
-  for (const id of selectedIds) {
-    await Api.deleteCard(id);
+  selectionDeleteBtn.disabled = true;
+  try {
+    for (const id of selectedIds) await Api.deleteCard(id);
+  } finally {
+    // 途中で失敗しても、そこまでに消えた分は画面に反映する。
+    leaveSelectMode();
+    await reloadCards();
   }
-  selectMode = false;
-  selectedIds.clear();
-  selectModeBtn.hidden = false;
-  selectionBar.hidden = true;
-  await renderCards();
 });
 
 // ---- Thumbnail selection mode ----
@@ -156,611 +149,33 @@ thumbnailModeBtn.addEventListener("click", () => {
   else enterThumbnailMode();
 });
 
-async function renderCards() {
+const filter = createCardFilter({ onChange: renderCards });
+
+// サーバーからカードを取り直して表示する(追加・編集・削除・並び替えの後)。
+async function reloadCards() {
   latestCards = await Api.getCards(poolId);
   cardCountEl.textContent = `${latestCards.length}枚`;
-  updateFilterUI(latestCards);
-  const visibleCards = latestCards.filter(cardMatchesFilters);
+  filter.setCards(latestCards);
+  renderCards();
+}
 
-  if (latestCards.length === 0) {
-    cardListEl.className = "";
-    cardListEl.innerHTML =
-      '<div class="empty-state">まだカードがありません。右下の＋ボタンから追加してください。</div>';
-    return;
-  }
+// 手元にあるカードで表示だけ作り直す(絞り込み・表示の切り替え・選択モード)。
+function renderCards() {
+  const visibleCards = latestCards.filter(filter.matches);
   if (visibleCards.length === 0) {
     cardListEl.className = "";
-    cardListEl.innerHTML = '<div class="empty-state">絞り込み条件に一致するカードがありません。</div>';
+    cardListEl.innerHTML =
+      latestCards.length === 0
+        ? '<div class="empty-state">まだカードがありません。右下の＋ボタンから追加してください。</div>'
+        : '<div class="empty-state">絞り込み条件に一致するカードがありません。</div>';
     return;
   }
-  if (viewMode === "grid") {
-    renderGridView(visibleCards);
-  } else {
-    renderListView(visibleCards);
-  }
-}
-
-// ---- Filtering (type / color / cost range / parallel) ----
-
-// UAのカードは5色(赤/青/緑/黄/紫)のみ。常にこの5色を表示する(データに存在するかは問わない)。
-const CARD_COLORS = ["赤", "青", "緑", "黄", "紫"];
-
-const COLOR_SWATCHES = {
-  "赤": { bg: "#e53e3e", text: "#fff" },
-  "青": { bg: "#3182ce", text: "#fff" },
-  "緑": { bg: "#38a169", text: "#fff" },
-  "黄": { bg: "#d69e2e", text: "#1a202c" },
-  "紫": { bg: "#805ad5", text: "#fff" },
-};
-
-const COST_RANGE_MIN = 0;
-const BP_RANGE_MIN = 0;
-// 必要エナジー/BPの上限は固定値ではなく、プールの実データにある最大値まで
-// (BPは500刻み、必要エナジーは1刻み)。filterState.costRangeMax/bpRangeMaxに
-// 都度計算して入れる -- 詳細はrefreshRangeBounds()参照。
-const BP_STEP = 500;
-
-// 消費APは1/2/3で固定。発生エナジーは1/1+/2/2+/3で固定。プールに存在しない値は
-// ピルをdisabledにする(選べないことが見た目でも分かるように)。
-const AP_VALUES = [1, 2, 3];
-const GENERATED_ENERGY_VALUES = ["1", "1+", "2", "2+", "3"];
-
-// レアリティは★の有無を統合して扱う(例: "R"と"R★"は同じ"R"として絞り込む)。
-const RARITY_ORDER = ["SR", "R", "U", "C", "PcSR", "PcR", "PcC", "UR", "SP", "PR"];
-function baseRarity(rarity) {
-  return (rarity || "").replace(/★+$/, "");
-}
-
-// 選択肢はプールに実際に存在するレアリティだけ(統合済み)。既知の並び順
-// (RARITY_ORDER)にあるものはその順で、それ以外(未知のレアリティ)は末尾に
-// 五十音順で足す。
-function presentRarities(cards) {
-  const present = new Set();
-  for (const card of cards) {
-    const base = baseRarity(card.rarity);
-    if (base) present.add(base);
-  }
-  const known = RARITY_ORDER.filter((r) => present.has(r));
-  const unknown = [...present].filter((r) => !RARITY_ORDER.includes(r)).sort((a, b) => a.localeCompare(b, "ja"));
-  return [...known, ...unknown];
-}
-
-// カード番号の「_」より前が商品名（例: EX07BT_BLC-2-004 → EX07BT）。
-// オリカは CARD-001 のような採番で「_」を持たないので、商品名は付かない。
-function productCode(card) {
-  const name = (card && card.name) || "";
-  const i = name.indexOf("_");
-  return i > 0 ? name.slice(0, i) : "";
-}
-
-// プールに実在する商品名だけを、名前順で返す。
-function presentProducts(cards) {
-  const present = new Set();
-  for (const card of cards) {
-    const code = productCode(card);
-    if (code) present.add(code);
-  }
-  return [...present].sort((a, b) => a.localeCompare(b, "ja"));
-}
-
-const filterState = {
-  types: new Set(),
-  products: new Set(),
-  colors: new Set(),
-  triggers: new Set(),
-  rarities: new Set(),
-  aps: new Set(),
-  attributes: new Set(),
-  generatedEnergies: new Set(),
-  costMin: COST_RANGE_MIN,
-  costMax: COST_RANGE_MIN,
-  costRangeMax: COST_RANGE_MIN,
-  bpMin: BP_RANGE_MIN,
-  bpMax: BP_RANGE_MIN,
-  bpRangeMax: BP_RANGE_MIN,
-  excludeParallel: false,
-  excludeAllColor: true, // on by default, unlike the other filters -- see updateFilterUI()
-  searchQuery: "", // matches against cardName / effect, see cardMatchesFilters
-};
-
-// 必要エナジー/BPの上限をプールの実データの最大値に追従させる。以前の上限
-// ちょうどに絞り込みのmaxが合わせてあった場合(=「上限なし」の意味で使われていた
-// 場合)は新しい上限に追従させ、ユーザーが意図的にそれより低い値へ絞っていた
-// 場合はそのまま維持する(ただし新しい上限を超えていたらクランプする)。
-function refreshRangeBounds(cards, getValue, step, state, minKey, maxKey, rangeMaxKey) {
-  let max = 0;
-  for (const card of cards) {
-    const v = getValue(card);
-    if (v !== null && v !== undefined) max = Math.max(max, v);
-  }
-  const newRangeMax = Math.max(step, Math.ceil(max / step) * step);
-  const wasUnrestricted = state[maxKey] >= state[rangeMaxKey];
-  state[rangeMaxKey] = newRangeMax;
-  if (wasUnrestricted || state[maxKey] > newRangeMax) state[maxKey] = newRangeMax;
-  if (state[minKey] > newRangeMax) state[minKey] = newRangeMax;
-}
-
-const filterTypeGroup = document.getElementById("filter-type-group");
-const filterColorGroup = document.getElementById("filter-color-group");
-const filterTriggerGroup = document.getElementById("filter-trigger-group");
-const filterRarityGroup = document.getElementById("filter-rarity-group");
-const filterProductGroup = document.getElementById("filter-product-group");
-const filterApGroup = document.getElementById("filter-ap-group");
-const filterAttributeGroup = document.getElementById("filter-attribute-group");
-const filterGeneratedEnergyGroup = document.getElementById("filter-generated-energy-group");
-const filterParallelCheckbox = document.getElementById("filter-parallel-checkbox");
-const filterAllColorWrap = document.getElementById("filter-all-color-wrap");
-const filterAllColorCheckbox = document.getElementById("filter-all-color-checkbox");
-const filterClearBtn = document.getElementById("filter-clear-btn");
-const filterSearchInput = document.getElementById("filter-search-input");
-const filterCostMinInput = document.getElementById("filter-cost-min");
-const filterCostMaxInput = document.getElementById("filter-cost-max");
-const filterCostFill = document.getElementById("filter-cost-fill");
-const filterCostMinLabel = document.getElementById("filter-cost-min-label");
-const filterCostMaxLabel = document.getElementById("filter-cost-max-label");
-const filterBpMinInput = document.getElementById("filter-bp-min");
-const filterBpMaxInput = document.getElementById("filter-bp-max");
-const filterBpFill = document.getElementById("filter-bp-fill");
-const filterBpMinLabel = document.getElementById("filter-bp-min-label");
-const filterBpMaxLabel = document.getElementById("filter-bp-max-label");
-
-function createFilterCheckbox(label, checked, onChange) {
-  const wrapper = document.createElement("label");
-  wrapper.className = "filter-checkbox-item";
-  const input = document.createElement("input");
-  input.type = "checkbox";
-  input.checked = checked;
-  input.addEventListener("change", () => onChange(input.checked));
-  wrapper.appendChild(input);
-  wrapper.appendChild(document.createTextNode(label));
-  return wrapper;
-}
-
-function createFilterPill(label, active, onClick) {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "filter-pill";
-  btn.setAttribute("aria-pressed", String(active));
-  btn.textContent = label;
-  btn.addEventListener("click", onClick);
-  return btn;
-}
-
-function applyColorSwatch(pill, colorName, active) {
-  const swatch = COLOR_SWATCHES[colorName];
-  if (!swatch) return;
-  pill.style.borderColor = swatch.bg;
-  if (active) {
-    pill.style.background = swatch.bg;
-    pill.style.color = swatch.text;
-  }
-}
-
-function toggleInSet(set, value) {
-  if (set.has(value)) set.delete(value);
-  else set.add(value);
-}
-
-// Two overlapping native <input type="range"> elements can only ever hand a
-// click/drag to whichever one paint order currently favors -- when both
-// thumbs land on the same value, that's a single fixed choice, so the other
-// thumb becomes ungrabbable at that position no matter which side of it you
-// grab. Rather than fight the browser's own thumb-drag hit-testing (which
-// resolves at the moment of the native pointerdown, too early to react to),
-// the wrapper drives the whole interaction itself. When the thumbs aren't
-// tied, pointerdown can commit to the closer one immediately. When they ARE
-// tied, though, committing immediately backfires: picking by which side of
-// the tied value the down-point falls on means grabbing *exactly on* the
-// tied pixel always resolves to the same thumb regardless of which way you
-// then drag, since no movement has happened yet to reveal intent -- so
-// dragging right from dead center could still only ever pull min (which
-// immediately re-clamps to max and looks like nothing moved). Instead, a
-// down on a tied pair stays undecided until the first move that actually
-// goes to a different value, and *that* direction picks the thumb -- so
-// grabbing the exact overlap point and dragging either way works.
-//
-// Shared between the 必要エナジー (cost) and BP sliders, which are otherwise
-// identical in every way except their range and where they read/write in
-// filterState -- pulled out into one generic controller once a second range
-// slider needed the exact same delicate drag logic as the first.
-function setupRangeSlider({ minInput, maxInput, fillEl, minLabel, maxLabel, getRangeMin, getRangeMax, getMin, setMin, getMax, setMax, onChange, step = 1 }) {
-  const wrap = minInput.closest(".range-slider-wrap");
-  let draggingThumb = null; // "min" | "max" | null
-  let dragTiedValue = null; // set while a down-on-tied-thumbs drag hasn't picked a direction yet
-
-  function valueFromClientX(clientX) {
-    const rangeMin = getRangeMin();
-    const rangeMax = getRangeMax();
-    const rect = wrap.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const raw = rangeMin + pct * (rangeMax - rangeMin);
-    // BPは500刻みなど、ドラッグで動く値自体をstep単位に丸める(表示ラベルの
-    // 数字とスライダーの見た目のステップ幅を一致させるため)。
-    return Math.round((raw - rangeMin) / step) * step + rangeMin;
-  }
-
-  function pickThumb(clientX) {
-    const pointerValue = valueFromClientX(clientX);
-    const minVal = getMin();
-    const maxVal = getMax();
-    if (minVal === maxVal) return pointerValue <= minVal ? "min" : "max";
-    return Math.abs(pointerValue - minVal) < Math.abs(pointerValue - maxVal) ? "min" : "max";
-  }
-
-  function updateUI() {
-    const rangeMin = getRangeMin();
-    const rangeMax = getRangeMax();
-    minInput.min = rangeMin;
-    minInput.max = rangeMax;
-    maxInput.min = rangeMin;
-    maxInput.max = rangeMax;
-    const range = rangeMax - rangeMin || 1;
-    const minVal = getMin();
-    const maxVal = getMax();
-    const leftPct = ((minVal - rangeMin) / range) * 100;
-    const rightPct = ((maxVal - rangeMin) / range) * 100;
-    fillEl.style.left = `${leftPct}%`;
-    fillEl.style.width = `${rightPct - leftPct}%`;
-    minLabel.textContent = minVal;
-    maxLabel.textContent = maxVal;
-    minInput.value = minVal;
-    maxInput.value = maxVal;
-  }
-
-  function moveThumb(clientX) {
-    const value = valueFromClientX(clientX);
-    if (draggingThumb === "min") setMin(Math.min(value, getMax()));
-    else setMax(Math.max(value, getMin()));
-    updateUI();
-    onChange();
-  }
-
-  wrap.addEventListener("pointerdown", (e) => {
-    const minVal = getMin();
-    const maxVal = getMax();
-    if (minVal === maxVal) {
-      draggingThumb = null;
-      dragTiedValue = minVal;
-    } else {
-      draggingThumb = pickThumb(e.clientX);
-      dragTiedValue = null;
-      moveThumb(e.clientX);
-    }
-    wrap.setPointerCapture(e.pointerId);
-  });
-  wrap.addEventListener("pointermove", (e) => {
-    if (draggingThumb) {
-      moveThumb(e.clientX);
-    } else if (dragTiedValue !== null) {
-      const value = valueFromClientX(e.clientX);
-      if (value < dragTiedValue) draggingThumb = "min";
-      else if (value > dragTiedValue) draggingThumb = "max";
-      if (draggingThumb) moveThumb(e.clientX);
-    }
-  });
-  wrap.addEventListener("pointerup", (e) => {
-    // A plain click (no drag) on a tied pair never resolved a direction above
-    // -- fall back to the down-position tie-break so a simple click-to-jump
-    // still does something.
-    if (!draggingThumb && dragTiedValue !== null) {
-      draggingThumb = pickThumb(e.clientX);
-      moveThumb(e.clientX);
-    }
-    draggingThumb = null;
-    dragTiedValue = null;
-  });
-  wrap.addEventListener("pointercancel", () => {
-    draggingThumb = null;
-    dragTiedValue = null;
-  });
-
-  minInput.addEventListener("input", () => {
-    let value = Number(minInput.value);
-    if (value > getMax()) value = getMax();
-    setMin(value);
-    updateUI();
-    onChange();
-  });
-  maxInput.addEventListener("input", () => {
-    let value = Number(maxInput.value);
-    if (value < getMin()) value = getMin();
-    setMax(value);
-    updateUI();
-    onChange();
-  });
-
-  return { updateUI };
-}
-
-const costSlider = setupRangeSlider({
-  minInput: filterCostMinInput,
-  maxInput: filterCostMaxInput,
-  fillEl: filterCostFill,
-  minLabel: filterCostMinLabel,
-  maxLabel: filterCostMaxLabel,
-  getRangeMin: () => COST_RANGE_MIN,
-  getRangeMax: () => filterState.costRangeMax,
-  getMin: () => filterState.costMin,
-  setMin: (v) => (filterState.costMin = v),
-  getMax: () => filterState.costMax,
-  setMax: (v) => (filterState.costMax = v),
-  onChange: renderCards,
-});
-
-const bpSlider = setupRangeSlider({
-  minInput: filterBpMinInput,
-  maxInput: filterBpMaxInput,
-  fillEl: filterBpFill,
-  minLabel: filterBpMinLabel,
-  maxLabel: filterBpMaxLabel,
-  getRangeMin: () => BP_RANGE_MIN,
-  getRangeMax: () => filterState.bpRangeMax,
-  getMin: () => filterState.bpMin,
-  setMin: (v) => (filterState.bpMin = v),
-  getMax: () => filterState.bpMax,
-  setMax: (v) => (filterState.bpMax = v),
-  onChange: renderCards,
-  step: BP_STEP,
-});
-
-// Gathers the distinct non-empty values actually present across `cards` for
-// `field` (or, for an array field like attribute, every distinct element),
-// sorted for stable pill ordering -- used for rarity/ap/attribute/
-// generatedEnergy, whose possible values aren't a small fixed set the way
-// type/color/trigger are, so the filter pills are built from whatever's
-// actually in this pool rather than a hardcoded list.
-function distinctValues(cards, field, { isArray = false } = {}) {
-  const values = new Set();
-  for (const card of cards) {
-    if (isArray) {
-      for (const v of card[field] || []) values.add(v);
-    } else if (card[field] !== null && card[field] !== undefined && card[field] !== "") {
-      values.add(card[field]);
-    }
-  }
-  return [...values].sort((a, b) => String(a).localeCompare(String(b), "ja"));
-}
-
-function updateFilterUI() {
-  filterTypeGroup.innerHTML = "";
-  for (const [value, label] of Object.entries(CARD_TYPE_LABELS)) {
-    filterTypeGroup.appendChild(
-      createFilterCheckbox(label, filterState.types.has(value), () => {
-        toggleInSet(filterState.types, value);
-        renderCards();
-      })
-    );
-  }
-
-  filterColorGroup.innerHTML = "";
-  for (const color of CARD_COLORS) {
-    const active = filterState.colors.has(color);
-    const pill = createFilterPill(color, active, () => {
-      toggleInSet(filterState.colors, color);
-      renderCards();
-    });
-    applyColorSwatch(pill, color, active);
-    filterColorGroup.appendChild(pill);
-  }
-
-  filterTriggerGroup.innerHTML = "";
-  for (const [value, label] of Object.entries({ "": "トリガーなし", ...TRIGGER_LABELS })) {
-    filterTriggerGroup.appendChild(
-      createFilterCheckbox(label, filterState.triggers.has(value), () => {
-        toggleInSet(filterState.triggers, value);
-        renderCards();
-      })
-    );
-  }
-
-  // レアリティはプールに実在するものだけ(★の有無は統合済み)を表示する。
-  filterRarityGroup.innerHTML = "";
-  for (const rarity of presentRarities(latestCards)) {
-    filterRarityGroup.appendChild(
-      createFilterPill(rarity, filterState.rarities.has(rarity), () => {
-        toggleInSet(filterState.rarities, rarity);
-        renderCards();
-      })
-    );
-  }
-  shrinkPillTextToFit(filterRarityGroup);
-
-  // 商品名。オリカには付かないので、実在する商品名が無ければ項目ごと隠す。
-  const products = presentProducts(latestCards);
-  filterProductAccordion.hidden = products.length === 0;
-  filterProductGroup.innerHTML = "";
-  for (const code of products) {
-    filterProductGroup.appendChild(
-      createFilterPill(code, filterState.products.has(code), () => {
-        toggleInSet(filterState.products, code);
-        renderCards();
-      })
-    );
-  }
-  shrinkPillTextToFit(filterProductGroup);
-
-  // 消費APは1/2/3固定、プールに存在しない値はボタンをdisabledにする。
-  const presentAps = new Set(latestCards.map((c) => c.ap).filter((v) => v !== null && v !== undefined));
-  filterApGroup.innerHTML = "";
-  for (const ap of AP_VALUES) {
-    const pill = createFilterPill(String(ap), filterState.aps.has(ap), () => {
-      toggleInSet(filterState.aps, ap);
-      renderCards();
-    });
-    if (!presentAps.has(ap)) pill.disabled = true;
-    filterApGroup.appendChild(pill);
-  }
-
-  filterAttributeGroup.innerHTML = "";
-  for (const attribute of distinctValues(latestCards, "attribute", { isArray: true })) {
-    filterAttributeGroup.appendChild(
-      createFilterPill(attribute, filterState.attributes.has(attribute), () => {
-        toggleInSet(filterState.attributes, attribute);
-        renderCards();
-      })
-    );
-  }
-  shrinkPillTextToFit(filterAttributeGroup);
-
-  // 発生エナジーは1/1+/2/2+/3固定、プールに存在しない値はボタンをdisabledにする。
-  const presentGeneratedEnergies = new Set(latestCards.map((c) => c.generatedEnergy).filter(Boolean));
-  filterGeneratedEnergyGroup.innerHTML = "";
-  for (const ge of GENERATED_ENERGY_VALUES) {
-    const pill = createFilterPill(ge, filterState.generatedEnergies.has(ge), () => {
-      toggleInSet(filterState.generatedEnergies, ge);
-      renderCards();
-    });
-    if (!presentGeneratedEnergies.has(ge)) pill.disabled = true;
-    filterGeneratedEnergyGroup.appendChild(pill);
-  }
-
-  refreshRangeBounds(latestCards, (c) => c.cost, 1, filterState, "costMin", "costMax", "costRangeMax");
-  refreshRangeBounds(latestCards, (c) => parseBpValue(c.bp), BP_STEP, filterState, "bpMin", "bpMax", "bpRangeMax");
-  costSlider.updateUI();
-  bpSlider.updateUI();
-  filterParallelCheckbox.checked = filterState.excludeParallel;
-  // Only shown once there's actually something for it to filter out.
-  filterAllColorWrap.hidden = !latestCards.some((c) => c.color === "全て");
-  filterAllColorCheckbox.checked = filterState.excludeAllColor;
-
-  // 高さの固定は、filterAllColorWrapの表示/非表示が確定した後(=このupdateFilterUI
-  // が一度実行された後)でないと正しく測れない(先に測ると、後から表示される分の
-  // 高さが計算に含まれず「検索条件をリセット」が枠からはみ出てしまう)。
-  if (!filterHeightLocked) {
-    filterHeightLocked = true;
-    lockFilterAccordionHeight();
-  }
-}
-
-filterSearchInput.addEventListener("input", () => {
-  filterState.searchQuery = filterSearchInput.value.trim();
-  renderCards();
-});
-
-filterParallelCheckbox.addEventListener("change", () => {
-  filterState.excludeParallel = filterParallelCheckbox.checked;
-  renderCards();
-});
-
-filterAllColorCheckbox.addEventListener("change", () => {
-  filterState.excludeAllColor = filterAllColorCheckbox.checked;
-  renderCards();
-});
-
-filterClearBtn.addEventListener("click", () => {
-  filterState.types.clear();
-  filterState.colors.clear();
-  filterState.triggers.clear();
-  filterState.rarities.clear();
-  filterState.products.clear();
-  filterState.aps.clear();
-  filterState.attributes.clear();
-  filterState.generatedEnergies.clear();
-  filterState.costMin = COST_RANGE_MIN;
-  filterState.costMax = filterState.costRangeMax;
-  filterState.bpMin = BP_RANGE_MIN;
-  filterState.bpMax = filterState.bpRangeMax;
-  filterState.excludeParallel = false;
-  // 「プロモファイナルを除外」だけは初期値がON(他の絞り込みと違う)。リセットは
-  // 「ページを開いた直後の状態に戻す」という意味なので、ここもfalseではなく
-  // 初期値のtrueに戻す(falseにすると、リセットしたのに初期状態より表示が
-  // 増えるという直感に反する挙動になる)。
-  filterState.excludeAllColor = true;
-  filterState.searchQuery = "";
-  filterSearchInput.value = "";
-  updateFilterUI();
-  renderCards();
-});
-
-function cardMatchesFilters(card) {
-  if (filterState.types.size > 0 && !filterState.types.has(card.type)) return false;
-  // "全て"(ALL/colorless) cards match every color filter, not just an "全て" pill.
-  if (filterState.colors.size > 0 && card.color !== "全て" && !filterState.colors.has(card.color)) return false;
-  if (filterState.excludeAllColor && card.color === "全て") return false;
-  if (filterState.costMin > COST_RANGE_MIN || filterState.costMax < filterState.costRangeMax) {
-    if (card.cost === null || card.cost === undefined) return false;
-    if (card.cost < filterState.costMin || card.cost > filterState.costMax) return false;
-  }
-  if (filterState.bpMin > BP_RANGE_MIN || filterState.bpMax < filterState.bpRangeMax) {
-    const bpValue = parseBpValue(card.bp);
-    if (bpValue === null) return false;
-    if (bpValue < filterState.bpMin || bpValue > filterState.bpMax) return false;
-  }
-  if (filterState.excludeParallel && card.parallel) return false;
-  // card.trigger is undefined on cards saved before this field existed --
-  // treat that the same as "" (no trigger) rather than as a non-match.
-  if (filterState.triggers.size > 0 && !filterState.triggers.has(card.trigger || "")) return false;
-  if (filterState.rarities.size > 0 && !filterState.rarities.has(baseRarity(card.rarity))) return false;
-  if (filterState.products.size > 0 && !filterState.products.has(productCode(card))) return false;
-  if (filterState.aps.size > 0 && !filterState.aps.has(card.ap ?? null)) return false;
-  if (filterState.generatedEnergies.size > 0 && !filterState.generatedEnergies.has(card.generatedEnergy || "")) {
-    return false;
-  }
-  if (filterState.attributes.size > 0) {
-    const cardAttributes = card.attribute || [];
-    if (![...filterState.attributes].some((a) => cardAttributes.includes(a))) return false;
-  }
-  if (filterState.searchQuery) {
-    const query = filterState.searchQuery.toLowerCase();
-    const haystack = `${card.cardName || ""} ${card.effect || ""}`.toLowerCase();
-    if (!haystack.includes(query)) return false;
-  }
-  return true;
-}
-
-// レアリティ/特徴のボタンは横幅いっぱいで縦に並ぶため、長い文字列(特に特徴)が
-// 入りきらないことがある。折りたたみが開いた瞬間(閉じている間は幅の計測ができない
-// ため)にだけ計測し、はみ出していれば収まるまでフォントサイズを下げる。
-function shrinkPillTextToFit(container) {
-  for (const pill of container.querySelectorAll(".filter-pill")) {
-    pill.style.fontSize = "";
-    let fontSize = parseFloat(getComputedStyle(pill).fontSize);
-    const minPx = 10;
-    while (pill.scrollWidth > pill.clientWidth && fontSize > minPx) {
-      fontSize -= 1;
-      pill.style.fontSize = `${fontSize}px`;
-    }
-  }
-}
-
-const filterRarityAccordion = document.getElementById("filter-rarity-accordion");
-const filterProductAccordion = document.getElementById("filter-product-accordion");
-const filterAttributeAccordion = document.getElementById("filter-attribute-accordion");
-filterRarityAccordion.addEventListener("toggle", () => {
-  if (filterRarityAccordion.open) shrinkPillTextToFit(filterRarityGroup);
-});
-filterAttributeAccordion.addEventListener("toggle", () => {
-  if (filterAttributeAccordion.open) shrinkPillTextToFit(filterAttributeGroup);
-});
-filterProductAccordion.addEventListener("toggle", () => {
-  if (filterProductAccordion.open) shrinkPillTextToFit(filterProductGroup);
-});
-
-// 折りたたみ一覧を「全部閉じた状態でちょうど収まる高さ」に固定し、それ以上は
-// スクロールで見せる(スクロールバー自体はCSSで非表示)。閉じている<details>の
-// 中身はレイアウトに寄与しないため、この高さは実際にどんな絞り込み候補が
-// 入っているかに関係なく一定 -- ただし、プロモファイナル除外チェックボックスの
-// 表示/非表示のようにupdateFilterUI()が確定させる要素もあるため、初回の
-// updateFilterUI()実行後に一度だけ測って固定する(呼び出し箇所はupdateFilterUI内)。
-let filterHeightLocked = false;
-function lockFilterAccordionHeight() {
-  const el = document.getElementById("filter-accordion-scroll");
-  el.style.height = "auto";
-  el.style.height = `${el.scrollHeight}px`;
+  const isGrid = viewMode === "grid";
+  cardListEl.className = isGrid ? "grid" : "deck-list";
+  cardListEl.replaceChildren(...visibleCards.map(isGrid ? createCardGridItem : createCardRow));
 }
 
 // ---- List view ----
-
-const CARD_TYPE_LABELS = { character: "キャラクター", event: "イベント", field: "フィールド" };
-const TRIGGER_LABELS = {
-  active: "アクティブ",
-  drow: "ドロー",
-  final: "ファイナル",
-  get: "ゲット",
-  raid: "レイド",
-  special: "スペシャル",
-  color: "カラー",
-};
 
 // 一覧表示・グリッド表示の両方で共有する、カード右上のステータスバッジ。
 // 「複数枚追加」で登録されたまま一度も編集されていないカードに出す。
@@ -786,14 +201,6 @@ function cardCaption(card) {
   if (card.trigger && TRIGGER_LABELS[card.trigger]) parts.push(`トリガー: ${TRIGGER_LABELS[card.trigger]}`);
   if (card.parallel) parts.push("パラレル");
   return parts.join(" ・ ");
-}
-
-function renderListView(cards) {
-  cardListEl.className = "deck-list";
-  cardListEl.innerHTML = "";
-  for (const card of cards) {
-    cardListEl.appendChild(createCardRow(card));
-  }
 }
 
 function createCardRow(card) {
@@ -833,7 +240,7 @@ function createCardRow(card) {
     row.classList.add("editable-row");
     row.addEventListener("click", (e) => {
       if (e.target.closest(".drag-handle")) return;
-      openEditCardModal(card);
+      openCardModal(card);
     });
   }
 
@@ -853,14 +260,6 @@ function createCardRow(card) {
 }
 
 // ---- Grid view ----
-
-function renderGridView(cards) {
-  cardListEl.className = "grid";
-  cardListEl.innerHTML = "";
-  for (const card of cards) {
-    cardListEl.appendChild(createCardGridItem(card));
-  }
-}
 
 function createCardGridItem(card) {
   const item = document.createElement("div");
@@ -894,7 +293,7 @@ function createCardGridItem(card) {
     });
   } else {
     frame.classList.add("editable-frame");
-    frame.addEventListener("click", () => openEditCardModal(card));
+    frame.addEventListener("click", () => openCardModal(card));
   }
 
   if (currentPool && currentPool.thumbnailCardId === card.id) {
@@ -954,32 +353,36 @@ function closeCardZoom() {
 document.getElementById("card-zoom-close").addEventListener("click", closeCardZoom);
 bindModalDismissal(cardZoomOverlay, { onCancel: closeCardZoom });
 
-makeSortable(cardListEl, {
-  itemSelector: ".card-row",
-  onReorder: async (order) => {
+// 絞り込み中は見えているカードの中だけで並び替わる(隠れているカードの位置は
+// 変わらない。サーバー側のmergeOrder()参照)。
+async function saveCardOrder(order) {
+  try {
     await Api.reorderCards(order);
-    await renderCards();
-  },
-});
-
+  } finally {
+    await reloadCards();
+  }
+}
+makeSortable(cardListEl, { itemSelector: ".card-row", onReorder: saveCardOrder });
 makeSortable(cardListEl, {
   itemSelector: ".card-item",
   handleSelector: ".card-frame",
   axis: "grid",
-  onReorder: async (order) => {
-    await Api.reorderCards(order);
-    await renderCards();
-  },
+  onReorder: saveCardOrder,
 });
 
 nameInput.addEventListener("change", async () => {
+  if (!currentPool) return;
   const name = nameInput.value.trim();
-  if (!name || !poolId) return;
-  await Api.renamePool(poolId, name);
+  try {
+    if (name && name !== currentPool.name) currentPool = await Api.renamePool(poolId, name);
+  } finally {
+    // 空欄なら元の名前に戻す。同じ名前が既にあれば「(1)」等が付くので、実際の名前を出す。
+    nameInput.value = currentPool.name;
+  }
 });
 
 nameInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") nameInput.blur();
+  if (e.key === "Enter" && !isImeKeydown(e)) nameInput.blur();
 });
 
 // ---- Add/edit-card modal ----
@@ -1019,10 +422,6 @@ const modalOricardEditBtn = document.getElementById("modal-oricard-edit-btn");
 const modalStatus = document.getElementById("modal-status");
 const modalActionsNormal = document.getElementById("modal-actions-normal");
 
-const cropPopup = document.getElementById("crop-popup");
-const cropPopupStage = document.getElementById("crop-popup-stage");
-
-let cropTool = null;
 let croppedBlob = null;
 let editingCard = null; // null = adding a new card, otherwise the card being edited
 
@@ -1064,116 +463,116 @@ function showImagePreview(src) {
   modalImageArea.appendChild(preview);
 }
 
+// トリミングし直した画像(未保存)があればそれを、無ければ登録済みの画像を出す。
+let previewObjectUrl = null;
 function refreshImageArea() {
-  if (croppedBlob) showImagePreview(URL.createObjectURL(croppedBlob));
+  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+  previewObjectUrl = croppedBlob ? URL.createObjectURL(croppedBlob) : null;
+  if (previewObjectUrl) showImagePreview(previewObjectUrl);
   else if (editingCard) showImagePreview(Api.cardImageUrl(editingCard));
   else showImagePlaceholder();
 }
 
-// crop-popupは「1枚追加/編集」フローと「複数枚追加」フローの両方で共有する
-// (トリミングのUI自体は同じものを再利用し、OKを押した時にどちらの結果として
-// 扱うかをcropContextで振り分ける)。cropContext===null なら従来通りcroppedBlob
-// (1枚追加/編集モーダルのプレビュー用)、{type:"bulk", index} ならbulkAddItems
-// の該当インデックスのblobを差し替える。
-let cropContext = null;
+// ---- トリミングのポップアップ ----
+//
+// 「1枚追加/編集」と「複数枚追加」の両方から使う。OKを押すと、切り抜いた画像を
+// openCropPopup()に渡したonDone(blob)で返す。キャンセルなら何も呼ばれない。
 
-function openCropPopup(file, context) {
-  cropContext = context || null;
-  cropPopupStage.innerHTML = "";
+const cropPopup = document.getElementById("crop-popup");
+const cropOkBtn = document.getElementById("crop-popup-ok");
+const cropTool = new CropTool(document.getElementById("crop-popup-stage"));
+let onCropDone = null;
+
+async function openCropPopup(file, onDone) {
+  onCropDone = onDone;
   cropPopup.hidden = false;
-  cropTool = new CropTool(cropPopupStage);
-  cropTool.loadFile(file);
+  cropOkBtn.disabled = true; // 読み込めるまでは切り抜けない
+  try {
+    await cropTool.loadFile(file);
+    cropOkBtn.disabled = false;
+  } catch (err) {
+    closeCropPopup();
+    showToast(err.message, { type: "error", duration: 6000 });
+  }
 }
 
 function closeCropPopup() {
   cropPopup.hidden = true;
-  modalFileInput.value = "";
+  modalFileInput.value = ""; // 同じファイルを選び直してもchangeが起きるように
 }
 
-document.getElementById("crop-popup-ok").addEventListener("click", async () => {
-  const blob = await cropTool.toBlob(OUTPUT_W, OUTPUT_H);
-  if (cropContext && cropContext.type === "bulk") {
-    const item = bulkAddItems[cropContext.index];
-    if (item) {
-      item.blob = blob;
-      item.cropped = true;
-    }
-    cropContext = null;
+cropOkBtn.addEventListener("click", async () => {
+  cropOkBtn.disabled = true;
+  try {
+    const blob = await cropTool.toBlob(OUTPUT_W, OUTPUT_H);
     closeCropPopup();
-    renderBulkAddGrid();
-  } else {
-    croppedBlob = blob;
-    cropContext = null;
-    closeCropPopup();
-    refreshImageArea();
+    onCropDone(blob);
+  } catch (err) {
+    cropOkBtn.disabled = false;
+    showToast(err.message, { type: "error" });
   }
 });
-
-document.getElementById("crop-popup-cancel").addEventListener("click", () => {
-  cropContext = null;
-  closeCropPopup();
-});
-document.getElementById("crop-popup-close").addEventListener("click", () => {
-  cropContext = null;
-  closeCropPopup();
-});
+document.getElementById("crop-popup-cancel").addEventListener("click", closeCropPopup);
+document.getElementById("crop-popup-close").addEventListener("click", closeCropPopup);
 
 modalFileInput.addEventListener("change", () => {
   const file = modalFileInput.files[0];
   if (!file) return;
-  openCropPopup(file);
+  openCropPopup(file, (blob) => {
+    croppedBlob = blob;
+    refreshImageArea();
+  });
 });
 
-function openAddCardModal() {
-  editingCard = null;
-  croppedBlob = null;
-  cropTool = null;
-  modalNameInput.value = "";
-  modalNameInput.placeholder = formatCardName(computeNextCardNumber(latestCards));
-  modalCardNameInput.value = "";
-  modalTypeInput.value = "";
-  modalCostInput.value = "";
-  modalColorInput.value = "";
-  modalTriggerInput.value = "";
-  modalParallelInput.checked = false;
-  modalRarityInput.value = "";
-  modalApInput.value = "";
-  modalBpInput.value = "";
-  modalAttributeInput.value = "";
-  modalGeneratedEnergyInput.value = "";
-  modalEffectInput.value = "";
-  setModalStatus("", "");
-  modalTitle.textContent = "カードを追加";
-  modalDeleteBtn.hidden = true;
-  modalOricardEditBtn.hidden = true;
-  showImagePlaceholder();
-  modal.hidden = false;
-}
+// ---- 入力欄とカードの項目の対応 ----
 
-function openEditCardModal(card) {
-  editingCard = card;
-  croppedBlob = null;
-  cropTool = null;
+function fillModalFields(card = {}) {
   modalNameInput.value = card.name || "";
   modalNameInput.placeholder = formatCardName(computeNextCardNumber(latestCards));
   modalCardNameInput.value = card.cardName || "";
   modalTypeInput.value = card.type || "";
-  modalCostInput.value = card.cost !== null && card.cost !== undefined ? card.cost : "";
+  modalCostInput.value = card.cost ?? "";
   modalColorInput.value = card.color || "";
   modalTriggerInput.value = card.trigger || "";
   modalParallelInput.checked = Boolean(card.parallel);
   modalRarityInput.value = card.rarity || "";
-  modalApInput.value = card.ap !== null && card.ap !== undefined ? card.ap : "";
+  modalApInput.value = card.ap ?? "";
   modalBpInput.value = card.bp || "";
   modalAttributeInput.value = (card.attribute || []).join(", ");
   modalGeneratedEnergyInput.value = card.generatedEnergy || "";
   modalEffectInput.value = card.effect || "";
+}
+
+function readModalFields() {
+  return {
+    // 空欄なら、プレースホルダーに出している次の連番(CARD-001形式)をそのまま使う。
+    name: modalNameInput.value.trim() || modalNameInput.placeholder,
+    cardName: modalCardNameInput.value.trim(),
+    type: modalTypeInput.value,
+    cost: modalCostInput.value,
+    color: modalColorInput.value.trim(),
+    trigger: modalTriggerInput.value,
+    parallel: modalParallelInput.checked,
+    rarity: modalRarityInput.value.trim(),
+    ap: modalApInput.value,
+    bp: modalBpInput.value.trim(),
+    attribute: parseAttributeInput(modalAttributeInput.value),
+    generatedEnergy: modalGeneratedEnergyInput.value.trim(),
+    effect: modalEffectInput.value.trim(),
+  };
+}
+
+// card を渡すと編集、省略すると新規追加。
+function openCardModal(card = null) {
+  editingCard = card;
+  croppedBlob = null;
+  fillModalFields(card || {});
+  refreshImageArea();
   setModalStatus("", "");
-  modalTitle.textContent = "カードを編集";
-  modalDeleteBtn.hidden = false;
+  modalTitle.textContent = card ? "カードを編集" : "カードを追加";
+  modalDeleteBtn.hidden = !card;
   // オリカメーカーで作ったカード(作成時の設定が残っている)だけ再編集できる。
-  modalOricardEditBtn.hidden = !card.hasOricardState;
-  showImagePreview(Api.cardImageUrl(card));
+  modalOricardEditBtn.hidden = !(card && card.hasOricardState);
   modal.hidden = false;
 }
 
@@ -1189,7 +588,7 @@ modalDeleteBtn.addEventListener("click", async () => {
   if (!(await showConfirm(`「${displayName(editingCard)}」を削除します。よろしいですか?`))) return;
   await Api.deleteCard(editingCard.id);
   closeAddCardModal();
-  await renderCards();
+  await reloadCards();
 });
 
 function closeAddCardModal() {
@@ -1199,15 +598,13 @@ function closeAddCardModal() {
 
 document.getElementById("close-modal-btn").addEventListener("click", closeAddCardModal);
 
-// Bind add-card-modal before crop-popup so crop-popup (opened on top of it) is
-// treated as the topmost modal — Enter/Escape act on whichever is actually on top.
 bindModalDismissal(modal, {
   onCancel: closeAddCardModal,
   onConfirm: () => modalSaveBtn.click(),
 });
 bindModalDismissal(cropPopup, {
   onCancel: closeCropPopup,
-  onConfirm: () => document.getElementById("crop-popup-ok").click(),
+  onConfirm: () => cropOkBtn.click(),
 });
 
 // ---- Add-card entry point: choice between 1枚 / 複数枚 ----
@@ -1228,7 +625,7 @@ bindModalDismissal(addChoiceModal, { onCancel: closeAddChoiceModal });
 
 document.getElementById("add-choice-single-btn").addEventListener("click", () => {
   closeAddChoiceModal();
-  openAddCardModal();
+  openCardModal();
 });
 document.getElementById("add-choice-bulk-btn").addEventListener("click", () => {
   closeAddChoiceModal();
@@ -1322,13 +719,21 @@ async function openOricardModal(card = null) {
         if (oricardEditingCard) {
           // 編集モード: そのカードを作ったときの設定をそのまま読み込む
           // (スタイルもその中に入っているので、プールのスタイルは被せない)。
-          Api.getOricardState(oricardEditingCard.id).then((state) => {
-            if (openToken !== oricardOpenToken) return;
-            if (state && typeof win.oricardLoadJsonText === "function") {
+          // 読み込めないまま「更新する」を押すと、まっさらな状態で上書きしてしまうので
+          // ボタンを押せなくする。
+          Api.getOricardState(oricardEditingCard.id)
+            .then((state) => {
+              if (openToken !== oricardOpenToken) return;
+              if (!state) throw new Error("このカードの作成時の設定が見つかりませんでした");
               win.oricardLoadJsonText(JSON.stringify(state));
-            }
-            captureBaseline(); // 読み込み後の状態を基準にする
-          });
+              captureBaseline(); // 読み込み後の状態を基準にする
+            })
+            .catch((err) => {
+              if (openToken !== oricardOpenToken) return;
+              oricardStatus.textContent = err.message;
+              oricardStatus.className = "status-message error";
+              oricardAddBtn.disabled = true;
+            });
           return;
         }
         // 保存済みスタイルは常に反映する。以前は「自動適用オフ」で読み込まない
@@ -1488,7 +893,7 @@ oricardAddBtn.addEventListener("click", async () => {
         applyToAll: applyStyleToExisting(),
       });
     }
-    await renderCards();
+    await reloadCards();
     // 登録結果はモーダル内ではなく画面右下のトーストで知らせる(モーダルは閉じる)。
     closeOricardModal();
     showToast(`「${displayName(card)}」を${editing ? "更新" : "登録"}しました。`);
@@ -1657,7 +1062,7 @@ async function saveOricardStyleToPool(frame = oricardFrame, { confirmOverwrite =
         progress.textContent = `既存のオリカを描き直しています... (${d}/${t})`;
       });
       progress.remove();
-      await renderCards();
+      await reloadCards();
       if (total === 0) {
         showToast("描き直せる既存のオリカはありませんでした");
       } else {
@@ -1750,7 +1155,6 @@ function renderCardStyleSummary() {
   const src = style.previewImage || (style.bgIllust && style.bgIllust.data);
   cardStylePreview.style.backgroundImage = src ? `url("${src}")` : "";
   cardStyleState.textContent = "設定済み";
-  cardStyleApplyExisting.checked = applyStyleToExisting();
 }
 
 async function openCardStyleModal() {
@@ -1893,10 +1297,15 @@ const bulkAddStatus = document.getElementById("bulk-add-status");
 const bulkAddFileInput = document.getElementById("bulk-add-file-input");
 const bulkAddDoneBtn = document.getElementById("bulk-add-done-btn");
 
-let bulkAddItems = []; // [{ blob, cropped }]
+let bulkAddItems = []; // [{ blob, url }] urlはblobを表示するためのobject URL
+
+function setBulkItemBlob(item, blob) {
+  if (item.url) URL.revokeObjectURL(item.url);
+  item.blob = blob;
+  item.url = blob ? URL.createObjectURL(blob) : null;
+}
 
 function openBulkAddModal() {
-  bulkAddItems = [];
   bulkAddStatus.textContent = "";
   bulkAddStatus.className = "status-message";
   renderBulkAddGrid();
@@ -1904,18 +1313,20 @@ function openBulkAddModal() {
 }
 
 function closeBulkAddModal() {
+  if (bulkAddDoneBtn.disabled) return; // 登録中は閉じない
   bulkAddModal.hidden = true;
-  bulkAddFileInput.value = "";
+  for (const item of bulkAddItems) setBulkItemBlob(item, null);
+  bulkAddItems = [];
 }
 
 function renderBulkAddGrid() {
   bulkAddGrid.innerHTML = "";
-  bulkAddItems.forEach((item, index) => {
+  for (const item of bulkAddItems) {
     const tile = document.createElement("div");
     tile.className = "bulk-add-tile";
 
     const img = document.createElement("img");
-    img.src = URL.createObjectURL(item.blob);
+    img.src = item.url;
     img.draggable = false;
     tile.appendChild(img);
 
@@ -1926,7 +1337,10 @@ function renderBulkAddGrid() {
     cropBtn.textContent = "✂";
     cropBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      openCropPopup(item.blob, { type: "bulk", index });
+      openCropPopup(item.blob, (blob) => {
+        setBulkItemBlob(item, blob);
+        renderBulkAddGrid();
+      });
     });
     tile.appendChild(cropBtn);
 
@@ -1937,20 +1351,23 @@ function renderBulkAddGrid() {
     removeBtn.textContent = "✕";
     removeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      bulkAddItems.splice(index, 1);
+      setBulkItemBlob(item, null);
+      bulkAddItems = bulkAddItems.filter((other) => other !== item);
       renderBulkAddGrid();
     });
     tile.appendChild(removeBtn);
 
     bulkAddGrid.appendChild(tile);
-  });
+  }
 }
 
 document.getElementById("bulk-add-plus-btn").addEventListener("click", () => bulkAddFileInput.click());
 
 bulkAddFileInput.addEventListener("change", () => {
   for (const file of bulkAddFileInput.files) {
-    bulkAddItems.push({ blob: file, cropped: false });
+    const item = {};
+    setBulkItemBlob(item, file);
+    bulkAddItems.push(item);
   }
   bulkAddFileInput.value = "";
   renderBulkAddGrid();
@@ -1962,147 +1379,69 @@ bulkAddDoneBtn.addEventListener("click", async () => {
     return;
   }
   bulkAddDoneBtn.disabled = true;
-  bulkAddStatus.textContent = `登録中... (0/${bulkAddItems.length})`;
   bulkAddStatus.className = "status-message";
-  let nextNumber = computeNextCardNumber(latestCards);
+  const items = bulkAddItems;
+  const firstNumber = computeNextCardNumber(latestCards);
+  let done = 0;
+  let error = null;
   try {
-    for (let i = 0; i < bulkAddItems.length; i++) {
+    for (const item of items) {
+      bulkAddStatus.textContent = `登録中... (${done}/${items.length})`;
       await Api.addCard({
-        name: formatCardName(nextNumber),
+        name: formatCardName(firstNumber + done),
         poolId,
-        imageBlob: bulkAddItems[i].blob,
+        imageBlob: item.blob,
         unedited: true,
       });
-      nextNumber++;
-      bulkAddStatus.textContent = `登録中... (${i + 1}/${bulkAddItems.length})`;
+      done++;
     }
-    closeBulkAddModal();
-    await renderCards();
   } catch (err) {
-    bulkAddStatus.textContent = err.message;
-    bulkAddStatus.className = "status-message error";
-  } finally {
-    bulkAddDoneBtn.disabled = false;
+    error = err;
   }
+  bulkAddDoneBtn.disabled = false;
+
+  if (error) {
+    // 登録できた分は一覧から外し、もう一度「完了」を押しても二重に登録されないようにする。
+    for (const item of items.slice(0, done)) setBulkItemBlob(item, null);
+    bulkAddItems = items.slice(done);
+    renderBulkAddGrid();
+    bulkAddStatus.textContent =
+      (done > 0 ? `${done}枚は登録しましたが、残りの${bulkAddItems.length}枚で止まりました: ` : "") + error.message;
+    bulkAddStatus.className = "status-message error";
+  } else {
+    closeBulkAddModal();
+  }
+  if (done > 0) await reloadCards();
 });
 
 document.getElementById("close-bulk-add-modal-btn").addEventListener("click", closeBulkAddModal);
 bindModalDismissal(bulkAddModal, { onCancel: closeBulkAddModal });
 
-// PATCHes the currently-editing card (plus an image replace, if one was
-// cropped). Returns whether it succeeded, leaving the modal open with an
-// error message on failure either way.
-async function saveEditingCard() {
-  const name = modalNameInput.value.trim() || modalNameInput.placeholder;
-  const cardName = modalCardNameInput.value.trim();
-  const type = modalTypeInput.value;
-  const cost = modalCostInput.value;
-  const color = modalColorInput.value.trim();
-  const trigger = modalTriggerInput.value;
-  const parallel = modalParallelInput.checked;
-  const rarity = modalRarityInput.value.trim();
-  const ap = modalApInput.value;
-  const bp = modalBpInput.value.trim();
-  const attribute = parseAttributeInput(modalAttributeInput.value);
-  const generatedEnergy = modalGeneratedEnergyInput.value.trim();
-  const effect = modalEffectInput.value.trim();
-
-  setModalStatus("保存中...", "");
-  try {
-    if (croppedBlob) {
-      await Api.replaceCardImage(editingCard.id, croppedBlob);
-    }
-    await Api.updateCard(editingCard.id, {
-      name,
-      cardName,
-      type,
-      cost,
-      color,
-      trigger,
-      parallel,
-      rarity,
-      ap,
-      bp,
-      attribute,
-      generatedEnergy,
-      effect,
-    });
-    return true;
-  } catch (err) {
-    setModalStatus(err.message, "error");
-    return false;
-  }
-}
-
 modalSaveBtn.addEventListener("click", async () => {
-  const name = modalNameInput.value.trim() || modalNameInput.placeholder;
-  const cardName = modalCardNameInput.value.trim();
-  const type = modalTypeInput.value;
-  const cost = modalCostInput.value;
-  const color = modalColorInput.value.trim();
-  const trigger = modalTriggerInput.value;
-  const parallel = modalParallelInput.checked;
-  const rarity = modalRarityInput.value.trim();
-  const ap = modalApInput.value;
-  const bp = modalBpInput.value.trim();
-  const attribute = parseAttributeInput(modalAttributeInput.value);
-  const generatedEnergy = modalGeneratedEnergyInput.value.trim();
-  const effect = modalEffectInput.value.trim();
-
-  if (editingCard) {
-    if (await saveEditingCard()) {
-      closeAddCardModal();
-      await renderCards();
-    }
-    return;
-  }
-
-  if (!croppedBlob) {
+  if (!editingCard && !croppedBlob) {
     setModalStatus("画像を選択してください", "error");
     return;
   }
-
   setModalStatus("保存中...", "");
+  modalSaveBtn.disabled = true; // 連打・Enterの押しっぱなしで二重に登録しない
   try {
-    const card = await Api.addCard({
-      name,
-      cardName,
-      cost,
-      color,
-      trigger,
-      parallel,
-      type,
-      rarity,
-      ap,
-      bp,
-      attribute,
-      generatedEnergy,
-      effect,
-      poolId,
-      imageBlob: croppedBlob,
-    });
-    setModalStatus(`「${displayName(card)}」を登録しました。続けて追加できます。`, "success");
-    croppedBlob = null;
-    cropTool = null;
-    modalNameInput.value = "";
-    modalCardNameInput.value = "";
-    modalTypeInput.value = "";
-    modalCostInput.value = "";
-    modalColorInput.value = "";
-    modalTriggerInput.value = "";
-    modalParallelInput.checked = false;
-    modalRarityInput.value = "";
-    modalApInput.value = "";
-    modalBpInput.value = "";
-    modalAttributeInput.value = "";
-    modalGeneratedEnergyInput.value = "";
-    modalEffectInput.value = "";
-    modalFileInput.value = "";
-    showImagePlaceholder();
-    await renderCards();
-    modalNameInput.placeholder = formatCardName(computeNextCardNumber(latestCards));
+    if (editingCard) {
+      if (croppedBlob) await Api.replaceCardImage(editingCard.id, croppedBlob);
+      await Api.updateCard(editingCard.id, readModalFields());
+      closeAddCardModal();
+      await reloadCards();
+    } else {
+      const card = await Api.addCard({ ...readModalFields(), poolId, imageBlob: croppedBlob });
+      await reloadCards();
+      croppedBlob = null;
+      fillModalFields();
+      refreshImageArea();
+      setModalStatus(`「${displayName(card)}」を登録しました。続けて追加できます。`, "success");
+    }
   } catch (err) {
     setModalStatus(err.message, "error");
+  } finally {
+    modalSaveBtn.disabled = false;
   }
 });
 
@@ -2124,7 +1463,7 @@ async function init() {
   currentPool = pool;
   nameInput.value = pool.name;
   renderCardStyleSummary();
-  await renderCards();
+  await reloadCards();
 }
 
 init();

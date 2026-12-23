@@ -51,7 +51,7 @@
           <details class="filter-accordion">
             <summary>カード名/効果で検索</summary>
             <div class="filter-accordion-body">
-              <input type="text" id="filter-search-input" placeholder="キーワードを入力" />
+              <input type="text" id="filter-search-input" placeholder="カード名・番号・効果" />
             </div>
           </details>
 
@@ -267,7 +267,7 @@
       </div>
     </div>
 
-    <input type="file" id="modal-file-input" accept="image/png,image/jpeg" capture="environment" hidden />
+    <input type="file" id="modal-file-input" accept="image/png,image/jpeg" hidden />
 
     <div class="modal-overlay" id="add-choice-modal" hidden>
       <div class="modal-card add-choice-card">
@@ -292,7 +292,7 @@
         <div class="oricard-frame-wrap">
           <iframe id="oricard-frame" class="oricard-frame" title="オリカメーカー"></iframe>
           <div class="oricard-unavailable" id="oricard-unavailable" hidden>
-            オリカメーカーが見つかりません(このマシン専用の機能です)。
+            オリカメーカーが見つかりません。
           </div>
         </div>
         <div id="oricard-status" class="status-message"></div>
@@ -356,6 +356,8 @@
   <script src="js/api.js"></script>
   <script src="js/dialog.js"></script>
   <script src="js/sortable.js"></script>
+  <script src="js/card-data.js"></script>
+  <script src="js/card-filter.js"></script>
   <script src="js/crop.js"></script>
   <script src="js/pool-detail.js"></script>
   <script src="js/register-sw.js"></script>

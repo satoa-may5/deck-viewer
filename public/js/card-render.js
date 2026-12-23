@@ -27,12 +27,7 @@ function createCardElement(card, id, count, opts) {
     frame.textContent = id;
   }
 
-  if (count !== null && count !== undefined) {
-    const badge = document.createElement("div");
-    badge.className = "badge";
-    badge.textContent = count;
-    frame.appendChild(badge);
-  }
+  setCountBadge(frame, count);
 
   if (opts && opts.isThumbnail) {
     // The flush border lives on the frame (tight fit around the card
@@ -52,4 +47,19 @@ function createCardElement(card, id, count, opts) {
   item.appendChild(frame);
   item.appendChild(caption);
   return item;
+}
+
+// カード右上の枚数バッジ。countがnullなら消す。
+function setCountBadge(frame, count) {
+  let badge = frame.querySelector(".badge");
+  if (count === null || count === undefined) {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement("div");
+    badge.className = "badge";
+    frame.appendChild(badge);
+  }
+  badge.textContent = count;
 }

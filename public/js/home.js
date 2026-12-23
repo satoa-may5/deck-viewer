@@ -1,191 +1,90 @@
 const tabs = document.getElementById("tabs");
-const panelDecks = document.getElementById("panel-decks");
-const panelPools = document.getElementById("panel-pools");
-const deckListEl = document.getElementById("deck-list");
-const poolListEl = document.getElementById("pool-list");
-const poolViewToggle = document.getElementById("pool-view-toggle");
-const deckViewToggle = document.getElementById("deck-view-toggle");
+const panels = {
+  decks: document.getElementById("panel-decks"),
+  pools: document.getElementById("panel-pools"),
+};
 
 const ACTIVE_TAB_KEY = "deck-viewer-active-tab";
-let activeTab = localStorage.getItem(ACTIVE_TAB_KEY) || "decks";
 
 function setActiveTab(tab) {
-  activeTab = tab;
+  if (!panels[tab]) tab = "decks";
   localStorage.setItem(ACTIVE_TAB_KEY, tab);
   for (const btn of tabs.querySelectorAll(".tab-btn")) {
     btn.classList.toggle("active", btn.dataset.tab === tab);
   }
-  panelDecks.hidden = tab !== "decks";
-  panelPools.hidden = tab !== "pools";
+  for (const [name, panel] of Object.entries(panels)) panel.hidden = name !== tab;
 }
 
 tabs.addEventListener("click", (e) => {
   const btn = e.target.closest(".tab-btn");
-  if (!btn) return;
-  setActiveTab(btn.dataset.tab);
+  if (btn) setActiveTab(btn.dataset.tab);
 });
 
-// ---- View mode (list / grid), default grid, per list ----
+// ---- 小さい部品 ----
 
-const POOL_VIEW_KEY = "deck-viewer-home-pool-view";
-const DECK_VIEW_KEY = "deck-viewer-home-deck-view";
-let poolViewMode = localStorage.getItem(POOL_VIEW_KEY) || "grid";
-let deckViewMode = localStorage.getItem(DECK_VIEW_KEY) || "grid";
-
-function updateViewToggleUI(toggleEl, mode) {
-  for (const btn of toggleEl.querySelectorAll(".view-toggle-btn")) {
-    btn.classList.toggle("active", btn.dataset.view === mode);
-  }
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
-poolViewToggle.addEventListener("click", (e) => {
-  const btn = e.target.closest(".view-toggle-btn");
-  if (!btn) return;
-  poolViewMode = btn.dataset.view;
-  localStorage.setItem(POOL_VIEW_KEY, poolViewMode);
-  updateViewToggleUI(poolViewToggle, poolViewMode);
-  renderPools();
-});
+function button(className, text, onClick, title) {
+  const btn = el("button", className, text);
+  btn.type = "button";
+  if (title) btn.title = title;
+  btn.addEventListener("click", onClick);
+  return btn;
+}
 
-deckViewToggle.addEventListener("click", (e) => {
-  const btn = e.target.closest(".view-toggle-btn");
-  if (!btn) return;
-  deckViewMode = btn.dataset.view;
-  localStorage.setItem(DECK_VIEW_KEY, deckViewMode);
-  updateViewToggleUI(deckViewToggle, deckViewMode);
-  renderDecks();
-});
+function link(className, text, href, title) {
+  const a = el("a", className, text);
+  a.href = href;
+  if (title) a.title = title;
+  return a;
+}
+
+function emptyState(html) {
+  const div = el("div", "empty-state");
+  div.innerHTML = html; // 固定文だけを渡すこと(ユーザーの入力は入れない)
+  return div;
+}
 
 function dragHandle() {
-  const span = document.createElement("span");
-  span.className = "drag-handle";
+  const span = el("span", "drag-handle");
   span.innerHTML =
     '<svg viewBox="0 0 16 16" fill="none"><path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
   return span;
 }
 
-function createMenu(actionDefs) {
-  const menu = document.createElement("details");
-  menu.className = "deck-menu";
-  const summary = document.createElement("summary");
-  summary.className = "icon-btn";
-  summary.textContent = "⋮";
-  menu.appendChild(summary);
+// 名前 + 補足1行。一覧の行・インポート/エクスポートの行で共通。
+function createInfo(name, note, className = "deck-info") {
+  const info = el("div", className);
+  info.appendChild(el("strong", "", name));
+  info.appendChild(el("small", "", note));
+  return info;
+}
 
-  const menuBody = document.createElement("div");
-  menuBody.className = "deck-menu-body";
+function createMenu(actionDefs) {
+  const menu = el("details", "deck-menu");
+  menu.appendChild(el("summary", "icon-btn", "⋮"));
+  const menuBody = el("div", "deck-menu-body");
   for (const { label, danger, onClick } of actionDefs) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = label;
-    if (danger) btn.className = "danger";
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      menu.open = false;
-      await onClick();
-    });
-    menuBody.appendChild(btn);
+    menuBody.appendChild(
+      button(danger ? "danger" : "", label, async (e) => {
+        e.stopPropagation();
+        menu.open = false;
+        await onClick();
+      })
+    );
   }
   menu.appendChild(menuBody);
   return menu;
 }
 
-function startRename(row, currentName, onSave, onCancel) {
-  row.innerHTML = "";
-
-  const input = document.createElement("input");
-  input.type = "text";
-  input.value = currentName;
-  input.className = "rename-input";
-
-  const save = async () => {
-    const name = input.value.trim();
-    if (!name) return;
-    await onSave(name);
-  };
-
-  const saveBtn = document.createElement("button");
-  saveBtn.type = "button";
-  saveBtn.className = "btn primary";
-  saveBtn.textContent = "保存";
-  saveBtn.addEventListener("click", save);
-
-  const cancelBtn = document.createElement("button");
-  cancelBtn.type = "button";
-  cancelBtn.className = "btn";
-  cancelBtn.textContent = "キャンセル";
-  cancelBtn.addEventListener("click", onCancel);
-
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") save();
-    if (e.key === "Escape") onCancel();
-  });
-
-  row.appendChild(input);
-  row.appendChild(saveBtn);
-  row.appendChild(cancelBtn);
-
-  input.focus();
-  input.select();
-}
-
-// Same rename interaction as startRename, but for a compact grid tile caption
-// (used by pool/deck grid tiles) rather than a full list row.
-function startCaptionRename(captionEl, currentName, onSave, onCancel) {
-  captionEl.innerHTML = "";
-  const input = document.createElement("input");
-  input.type = "text";
-  input.className = "grid-rename-input";
-  input.value = currentName;
-
-  let done = false;
-  const finish = async (commit) => {
-    if (done) return;
-    done = true;
-    if (commit) {
-      const name = input.value.trim();
-      if (name) {
-        await onSave(name);
-        return;
-      }
-    }
-    onCancel();
-  };
-
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") finish(true);
-    if (e.key === "Escape") finish(false);
-  });
-  input.addEventListener("blur", () => finish(true));
-
-  captionEl.appendChild(input);
-  input.focus();
-  input.select();
-}
-
-function createThumbnailFrame(thumbnailUrl, name, onClick) {
-  const frame = document.createElement("div");
-  frame.className = "card-frame editable-frame";
-  if (thumbnailUrl) {
-    const img = document.createElement("img");
-    img.src = thumbnailUrl;
-    img.alt = name;
-    img.draggable = false;
-    frame.appendChild(img);
-  } else {
-    frame.classList.add("missing");
-    frame.textContent = "🂠";
-  }
-  frame.addEventListener("click", onClick);
-  return frame;
-}
-
-// 一覧表示(横並びの行)用の小さいサムネイル。グリッド表示の.card-frameと同じ
-// 画像/欠落時のフォールバック方針だが、クリックでの遷移は行全体(.deck-info)
-// 側が既に担っているためここには付けない。
-function createRowThumb(thumbnailUrl, name) {
-  const thumb = document.createElement("div");
-  thumb.className = "card-row-thumb";
+// サムネイル画像。未設定なら🂠を出す(グリッドの.card-frame・一覧の.card-row-thumb共通)。
+function createThumb(className, thumbnailUrl, name) {
+  const thumb = el("div", className);
   if (thumbnailUrl) {
     const img = document.createElement("img");
     img.src = thumbnailUrl;
@@ -199,324 +98,262 @@ function createRowThumb(thumbnailUrl, name) {
   return thumb;
 }
 
-// ---- Decks ----
+// その場で名前を書き換える入力欄。hostの中身を入力欄に差し替える。
+//   withButtons: true なら「保存」「キャンセル」も並べる(一覧の行用)。
+//                false なら入力欄だけで、外をクリックしても確定する(グリッドの見出し用)。
+// onDone(name | null) は1回だけ呼ばれる。取り消し・空欄・変更なしのときはnull。
+function startRename(host, currentName, { withButtons, onDone }) {
+  host.innerHTML = "";
+  const input = el("input", withButtons ? "rename-input" : "grid-rename-input");
+  input.type = "text";
+  input.value = currentName;
 
-const DECK_FAVORITES_ONLY_KEY = "deck-viewer-deck-favorites-only";
-let deckFavoritesOnly = localStorage.getItem(DECK_FAVORITES_ONLY_KEY) === "true";
-const deckFavoritesOnlyBtn = document.getElementById("deck-favorites-only-btn");
+  let done = false; // Enter連打や、確定後のblurで二重に保存しない
+  const finish = (commit) => {
+    if (done) return;
+    const name = input.value.trim();
+    if (commit && !name && withButtons) return; // 空欄のまま「保存」では閉じない
+    done = true;
+    onDone(commit && name && name !== currentName ? name : null);
+  };
 
-function updateDeckFavoritesOnlyUI() {
-  deckFavoritesOnlyBtn.classList.toggle("active", deckFavoritesOnly);
-  deckFavoritesOnlyBtn.setAttribute("aria-pressed", String(deckFavoritesOnly));
-}
-
-deckFavoritesOnlyBtn.addEventListener("click", () => {
-  deckFavoritesOnly = !deckFavoritesOnly;
-  localStorage.setItem(DECK_FAVORITES_ONLY_KEY, String(deckFavoritesOnly));
-  updateDeckFavoritesOnlyUI();
-  renderDecks();
-});
-
-async function toggleDeckFavorite(deck) {
-  await Api.updateDeck(deck.id, { favorite: !deck.favorite });
-  await renderDecks();
-}
-
-function createDeckFavoriteBtn(deck, { overlay = false } = {}) {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = overlay ? "icon-btn favorite card-frame-favorite-btn" : "icon-btn favorite";
-  btn.classList.toggle("active", Boolean(deck.favorite));
-  btn.title = deck.favorite ? "お気に入りから外す" : "お気に入りに追加";
-  btn.textContent = deck.favorite ? "★" : "☆";
-  btn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    await toggleDeckFavorite(deck);
+  input.addEventListener("keydown", (e) => {
+    if (isImeKeydown(e)) return;
+    if (e.key === "Enter") finish(true);
+    if (e.key === "Escape") finish(false);
   });
-  return btn;
-}
-
-async function renderDecks() {
-  updateDeckFavoritesOnlyUI();
-  let decks = await Api.getDecks();
-  if (deckFavoritesOnly) decks = decks.filter((d) => d.favorite);
-  if (decks.length === 0) {
-    deckListEl.className = "";
-    deckListEl.innerHTML = deckFavoritesOnly
-      ? '<div class="empty-state">お気に入りのデッキがありません。</div>'
-      : '<div class="empty-state">まだデッキがありません。上の「＋ デッキを作る」から作成するか、<br>「デッキをインポート」からインポートしてください。</div>';
-    return;
-  }
-  if (deckViewMode === "grid") {
-    deckListEl.className = "grid";
-    deckListEl.innerHTML = "";
-    for (const deck of decks) deckListEl.appendChild(createDeckGridItem(deck));
+  host.appendChild(input);
+  if (withButtons) {
+    host.appendChild(button("btn primary", "保存", () => finish(true)));
+    host.appendChild(button("btn", "キャンセル", () => finish(false)));
   } else {
-    deckListEl.className = "deck-list";
-    deckListEl.innerHTML = "";
-    for (const deck of decks) deckListEl.appendChild(createDeckRow(deck));
+    input.addEventListener("blur", () => finish(true));
   }
+  input.focus();
+  input.select();
 }
 
-function deckMenuActions(deck, row) {
-  return [
-    {
-      label: "リネーム",
-      onClick: () => {
-        startRename(
-          row,
-          deck.name,
-          async (name) => {
-            const full = await Api.getDeck(deck.id);
-            await Api.saveDeck({
-              id: deck.id,
-              name,
-              cards: full.cards,
-              poolIds: full.poolIds || [],
-              thumbnailCardId: full.thumbnailCardId || null,
-            });
-            await renderDecks();
-          },
-          renderDecks
-        );
+// ---- デッキ一覧 / カードプール一覧 ----
+//
+// 2つの一覧は、表示の切り替え(一覧/グリッド)・お気に入り・並び替え・リネーム・削除の
+// 動きが全く同じなので、違う部分だけを設定として受け取る1つの部品にしてある。
+//
+//   ids:        各要素のid(list / viewToggle / favoritesBtn / createBtn)
+//   keys:       localStorageのキー(view / favoritesOnly)
+//   api:        { getAll, create, update, remove, reorder }
+//   countText:  (item) => 補足の1行
+//   openUrl:    (item) => グリッドの画像(とopenOnRowClickなら行)を押したときの行き先
+//   rowActions / tileActions: (item, actions) => 並べるボタンの配列
+//   deleteMessage: (item) => 削除の確認文(Promiseでもよい)
+function createItemList({
+  ids,
+  keys,
+  api,
+  countText,
+  openUrl,
+  openOnRowClick,
+  rowActions,
+  tileActions,
+  deleteMessage,
+  emptyHtml,
+  emptyFavoritesHtml,
+}) {
+  const listEl = document.getElementById(ids.list);
+  const viewToggle = document.getElementById(ids.viewToggle);
+  const favoritesBtn = document.getElementById(ids.favoritesBtn);
+  let items = [];
+  let viewMode = localStorage.getItem(keys.view) === "list" ? "list" : "grid";
+  let favoritesOnly = localStorage.getItem(keys.favoritesOnly) === "true";
+
+  async function refresh() {
+    items = await api.getAll();
+    render();
+  }
+
+  function render() {
+    for (const btn of viewToggle.querySelectorAll(".view-toggle-btn")) {
+      btn.classList.toggle("active", btn.dataset.view === viewMode);
+    }
+    favoritesBtn.classList.toggle("active", favoritesOnly);
+    favoritesBtn.setAttribute("aria-pressed", String(favoritesOnly));
+
+    const visible = favoritesOnly ? items.filter((item) => item.favorite) : items;
+    listEl.innerHTML = "";
+    if (visible.length === 0) {
+      listEl.className = "";
+      listEl.appendChild(emptyState(favoritesOnly ? emptyFavoritesHtml : emptyHtml));
+      return;
+    }
+    listEl.className = viewMode === "grid" ? "grid" : "deck-list";
+    for (const item of visible) listEl.appendChild(viewMode === "grid" ? createTile(item) : createRow(item));
+  }
+
+  function setFavoritesOnly(value) {
+    favoritesOnly = value;
+    localStorage.setItem(keys.favoritesOnly, String(value));
+  }
+
+  // 保存に失敗しても、入力欄を出したままにせず一覧は必ず描き直す。
+  async function changeAndRefresh(change) {
+    try {
+      await change();
+    } finally {
+      await refresh();
+    }
+  }
+
+  function actionsFor(item) {
+    return {
+      rename: () => beginRename(item),
+      copy: () => changeAndRefresh(() => api.copy(item)),
+      remove: async () => {
+        if (!(await showConfirm(await deleteMessage(item)))) return;
+        await changeAndRefresh(() => api.remove(item.id));
       },
-    },
-    {
-      label: "複製",
-      onClick: async () => {
-        const full = await Api.getDeck(deck.id);
-        await Api.saveDeck({
-          name: `${deck.name} のコピー`,
-          cards: full.cards,
-          poolIds: full.poolIds || [],
-          thumbnailCardId: full.thumbnailCardId || null,
-        });
-        await renderDecks();
-      },
-    },
-    {
-      label: "削除",
-      danger: true,
-      onClick: async () => {
-        if (!(await showConfirm(`「${deck.name}」を削除します。よろしいですか?`))) return;
-        await Api.deleteDeck(deck.id);
-        await renderDecks();
-      },
-    },
-  ];
-}
+    };
+  }
 
-function createDeckRow(deck) {
-  const row = document.createElement("div");
-  row.className = "deck-row";
-  row.dataset.id = deck.id;
-
-  const info = document.createElement("div");
-  info.className = "deck-info";
-  const title = document.createElement("strong");
-  title.textContent = deck.name;
-  const small = document.createElement("small");
-  small.textContent = `合計 ${deck.totalCount}枚`;
-  info.appendChild(title);
-  info.appendChild(small);
-
-  const actions = document.createElement("div");
-  actions.className = "nav-links";
-
-  const viewLink = document.createElement("a");
-  viewLink.className = "btn";
-  viewLink.href = `deck-view.html?id=${encodeURIComponent(deck.id)}`;
-  viewLink.textContent = "画像出力";
-
-  const editLink = document.createElement("a");
-  editLink.className = "btn";
-  editLink.href = `builder.html?id=${encodeURIComponent(deck.id)}`;
-  editLink.textContent = "編集";
-
-  const menu = createMenu(deckMenuActions(deck, row));
-
-  actions.appendChild(createDeckFavoriteBtn(deck));
-  actions.appendChild(viewLink);
-  actions.appendChild(editLink);
-  actions.appendChild(menu);
-
-  const main = document.createElement("div");
-  main.className = "deck-row-main";
-  main.appendChild(dragHandle());
-  main.appendChild(createRowThumb(deck.thumbnailUrl, deck.name));
-  main.appendChild(info);
-
-  row.appendChild(main);
-  row.appendChild(actions);
-  return row;
-}
-
-function createDeckGridItem(deck) {
-  const item = document.createElement("div");
-  item.className = "card-item";
-  item.dataset.id = deck.id;
-
-  const frame = createThumbnailFrame(deck.thumbnailUrl, deck.name, () => {
-    location.href = `builder.html?id=${encodeURIComponent(deck.id)}`;
-  });
-  frame.appendChild(createDeckFavoriteBtn(deck, { overlay: true }));
-  item.appendChild(frame);
-
-  const caption = document.createElement("div");
-  caption.className = "card-caption";
-  caption.textContent = deck.name;
-  item.appendChild(caption);
-
-  const sub = document.createElement("div");
-  sub.className = "card-caption cost";
-  sub.textContent = `合計 ${deck.totalCount}枚`;
-  item.appendChild(sub);
-
-  const tileActions = document.createElement("div");
-  tileActions.className = "grid-tile-actions";
-
-  const viewBtn = document.createElement("a");
-  viewBtn.className = "icon-btn";
-  viewBtn.title = "画像出力";
-  viewBtn.textContent = "⬇";
-  viewBtn.href = `deck-view.html?id=${encodeURIComponent(deck.id)}`;
-
-  const renameBtn = document.createElement("button");
-  renameBtn.type = "button";
-  renameBtn.className = "icon-btn";
-  renameBtn.title = "リネーム";
-  renameBtn.textContent = "✎";
-  renameBtn.addEventListener("click", () => {
-    startCaptionRename(
-      caption,
-      deck.name,
-      async (name) => {
-        const full = await Api.getDeck(deck.id);
-        await Api.saveDeck({
-          id: deck.id,
-          name,
-          cards: full.cards,
-          poolIds: full.poolIds || [],
-          thumbnailCardId: full.thumbnailCardId || null,
-        });
-        await renderDecks();
-      },
-      renderDecks
-    );
-  });
-
-  const copyBtn = document.createElement("button");
-  copyBtn.type = "button";
-  copyBtn.className = "icon-btn";
-  copyBtn.title = "複製";
-  copyBtn.textContent = "⧉";
-  copyBtn.addEventListener("click", async () => {
-    const full = await Api.getDeck(deck.id);
-    await Api.saveDeck({
-      name: `${deck.name} のコピー`,
-      cards: full.cards,
-      poolIds: full.poolIds || [],
-      thumbnailCardId: full.thumbnailCardId || null,
+  function beginRename(item) {
+    const node = listEl.querySelector(`[data-id="${item.id}"]`);
+    if (!node) return;
+    const isGrid = node.classList.contains("card-item");
+    startRename(isGrid ? node.querySelector(".card-caption") : node, item.name, {
+      withButtons: !isGrid,
+      onDone: (name) => (name ? changeAndRefresh(() => api.update(item.id, { name })) : render()),
     });
-    await renderDecks();
-  });
-
-  const deleteBtn = document.createElement("button");
-  deleteBtn.type = "button";
-  deleteBtn.className = "icon-btn danger";
-  deleteBtn.title = "削除";
-  deleteBtn.textContent = "🗑";
-  deleteBtn.addEventListener("click", async () => {
-    if (!(await showConfirm(`「${deck.name}」を削除します。よろしいですか?`))) return;
-    await Api.deleteDeck(deck.id);
-    await renderDecks();
-  });
-
-  tileActions.appendChild(viewBtn);
-  tileActions.appendChild(renameBtn);
-  tileActions.appendChild(copyBtn);
-  tileActions.appendChild(deleteBtn);
-  item.appendChild(tileActions);
-
-  return item;
-}
-
-makeSortable(deckListEl, {
-  itemSelector: ".deck-row",
-  onReorder: async (order) => {
-    await Api.reorderDecks(order);
-    await renderDecks();
-  },
-});
-
-makeSortable(deckListEl, {
-  itemSelector: ".card-item",
-  handleSelector: ".card-frame",
-  axis: "grid",
-  onReorder: async (order) => {
-    await Api.reorderDecks(order);
-    await renderDecks();
-  },
-});
-
-// ---- Card pools ----
-
-const POOL_FAVORITES_ONLY_KEY = "deck-viewer-pool-favorites-only";
-let poolFavoritesOnly = localStorage.getItem(POOL_FAVORITES_ONLY_KEY) === "true";
-const poolFavoritesOnlyBtn = document.getElementById("pool-favorites-only-btn");
-
-function updatePoolFavoritesOnlyUI() {
-  poolFavoritesOnlyBtn.classList.toggle("active", poolFavoritesOnly);
-  poolFavoritesOnlyBtn.setAttribute("aria-pressed", String(poolFavoritesOnly));
-}
-
-poolFavoritesOnlyBtn.addEventListener("click", () => {
-  poolFavoritesOnly = !poolFavoritesOnly;
-  localStorage.setItem(POOL_FAVORITES_ONLY_KEY, String(poolFavoritesOnly));
-  updatePoolFavoritesOnlyUI();
-  renderPools();
-});
-
-async function toggleFavorite(pool) {
-  await Api.updatePool(pool.id, { favorite: !pool.favorite });
-  await renderPools();
-}
-
-function createFavoriteBtn(pool, { overlay = false } = {}) {
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = overlay ? "icon-btn favorite card-frame-favorite-btn" : "icon-btn favorite";
-  btn.classList.toggle("active", Boolean(pool.favorite));
-  btn.title = pool.favorite ? "お気に入りから外す" : "お気に入りに追加";
-  btn.textContent = pool.favorite ? "★" : "☆";
-  btn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    await toggleFavorite(pool);
-  });
-  return btn;
-}
-
-async function renderPools() {
-  updatePoolFavoritesOnlyUI();
-  let pools = await Api.getPools();
-  if (poolFavoritesOnly) pools = pools.filter((p) => p.favorite);
-  if (pools.length === 0) {
-    poolListEl.className = "";
-    poolListEl.innerHTML = poolFavoritesOnly
-      ? '<div class="empty-state">お気に入りのカードプールがありません。</div>'
-      : '<div class="empty-state">まだカードプールがありません。上の「＋ カードプールを作る」から作成するか、<br>「カードプールをインポート」からインポートしてください。</div>';
-    return;
   }
-  if (poolViewMode === "grid") {
-    poolListEl.className = "grid";
-    poolListEl.innerHTML = "";
-    for (const pool of pools) poolListEl.appendChild(createPoolGridItem(pool));
-  } else {
-    poolListEl.className = "deck-list";
-    poolListEl.innerHTML = "";
-    for (const pool of pools) poolListEl.appendChild(createPoolRow(pool));
+
+  function createFavoriteBtn(item, className) {
+    const btn = button(
+      `icon-btn favorite${className}`,
+      item.favorite ? "★" : "☆",
+      async (e) => {
+        e.stopPropagation();
+        await changeAndRefresh(() => api.update(item.id, { favorite: !item.favorite }));
+      },
+      item.favorite ? "お気に入りから外す" : "お気に入りに追加"
+    );
+    btn.classList.toggle("active", Boolean(item.favorite));
+    return btn;
   }
+
+  function createRow(item) {
+    const row = el("div", "deck-row");
+    row.dataset.id = item.id;
+
+    const info = createInfo(item.name, countText(item));
+    if (openOnRowClick) {
+      info.classList.add("clickable");
+      info.addEventListener("click", () => (location.href = openUrl(item)));
+    }
+    const main = el("div", "deck-row-main");
+    main.append(dragHandle(), createThumb("card-row-thumb", item.thumbnailUrl, item.name), info);
+
+    const actions = el("div", "nav-links");
+    actions.append(createFavoriteBtn(item, ""), ...rowActions(item, actionsFor(item)));
+
+    row.append(main, actions);
+    return row;
+  }
+
+  function createTile(item) {
+    const tile = el("div", "card-item");
+    tile.dataset.id = item.id;
+
+    const frame = createThumb("card-frame editable-frame", item.thumbnailUrl, item.name);
+    frame.addEventListener("click", () => (location.href = openUrl(item)));
+    frame.appendChild(createFavoriteBtn(item, " card-frame-favorite-btn"));
+
+    const actions = el("div", "grid-tile-actions");
+    actions.append(...tileActions(item, actionsFor(item)));
+
+    tile.append(
+      frame,
+      el("div", "card-caption", item.name),
+      el("div", "card-caption cost", countText(item)),
+      actions
+    );
+    return tile;
+  }
+
+  viewToggle.addEventListener("click", (e) => {
+    const btn = e.target.closest(".view-toggle-btn");
+    if (!btn) return;
+    viewMode = btn.dataset.view;
+    localStorage.setItem(keys.view, viewMode);
+    render();
+  });
+
+  favoritesBtn.addEventListener("click", () => {
+    setFavoritesOnly(!favoritesOnly);
+    render();
+  });
+
+  // 作った直後にそのまま名前を入力できるようにする。「お気に入りのみ表示」のままだと
+  // 新しいもの(★なし)が一覧に出てこないので、絞り込みは解除する。
+  document.getElementById(ids.createBtn).addEventListener("click", async () => {
+    const created = await api.create();
+    setFavoritesOnly(false);
+    await refresh();
+    beginRename(created);
+  });
+
+  // お気に入りで絞り込んでいるときは、見えているものの中だけで並び替わる
+  // (隠れているものの位置は変わらない。サーバー側のmergeOrder()参照)。
+  const onReorder = (order) => changeAndRefresh(() => api.reorder(order));
+  makeSortable(listEl, { itemSelector: ".deck-row", onReorder });
+  makeSortable(listEl, { itemSelector: ".card-item", handleSelector: ".card-frame", axis: "grid", onReorder });
+
+  return { refresh };
 }
+
+const deckEditUrl = (deck) => `builder.html?id=${encodeURIComponent(deck.id)}`;
+const deckViewUrl = (deck) => `deck-view.html?id=${encodeURIComponent(deck.id)}`;
+
+const deckList = createItemList({
+  ids: {
+    list: "deck-list",
+    viewToggle: "deck-view-toggle",
+    favoritesBtn: "deck-favorites-only-btn",
+    createBtn: "create-deck-row",
+  },
+  keys: { view: "deck-viewer-home-deck-view", favoritesOnly: "deck-viewer-deck-favorites-only" },
+  api: {
+    getAll: Api.getDecks,
+    create: () => Api.saveDeck({ name: "新しいデッキ", cards: [], poolIds: [] }),
+    update: Api.updateDeck,
+    remove: Api.deleteDeck,
+    reorder: Api.reorderDecks,
+    copy: async (deck) => {
+      const full = await Api.getDeck(deck.id);
+      if (!full) throw new ApiError("デッキが見つかりません", 404);
+      const { cards, poolIds, thumbnailCardId } = full;
+      await Api.saveDeck({ name: `${deck.name} のコピー`, cards, poolIds, thumbnailCardId });
+    },
+  },
+  countText: (deck) => `合計 ${deck.totalCount}枚`,
+  openUrl: deckEditUrl,
+  openOnRowClick: false, // 行には「編集」ボタンがある
+  rowActions: (deck, { rename, copy, remove }) => [
+    link("btn", "画像出力", deckViewUrl(deck)),
+    link("btn", "編集", deckEditUrl(deck)),
+    createMenu([
+      { label: "リネーム", onClick: rename },
+      { label: "複製", onClick: copy },
+      { label: "削除", danger: true, onClick: remove },
+    ]),
+  ],
+  tileActions: (deck, { rename, copy, remove }) => [
+    link("icon-btn", "⬇", deckViewUrl(deck), "画像出力"),
+    button("icon-btn", "✎", rename, "リネーム"),
+    button("icon-btn", "⧉", copy, "複製"),
+    button("icon-btn danger", "🗑", remove, "削除"),
+  ],
+  deleteMessage: (deck) => `「${deck.name}」を削除します。よろしいですか?`,
+  emptyHtml:
+    "まだデッキがありません。上の「＋ デッキを作る」から作成するか、<br>「デッキをインポート」からインポートしてください。",
+  emptyFavoritesHtml: "お気に入りのデッキがありません。",
+});
 
 // Deleting a pool cascades to delete its cards too, so any deck that has one
 // of those cards in its own card list (not just decks referencing the pool)
@@ -553,223 +390,35 @@ async function buildPoolDeleteWarning(pool) {
   return lines.join("\n");
 }
 
-function createPoolRow(pool) {
-  const row = document.createElement("div");
-  row.className = "deck-row";
-  row.dataset.id = pool.id;
+const poolActionButtons = (pool, { rename, remove }) => [
+  button("icon-btn", "✎", rename, "リネーム"),
+  button("icon-btn danger", "🗑", remove, "削除"),
+];
 
-  const info = document.createElement("div");
-  info.className = "deck-info clickable";
-  const title = document.createElement("strong");
-  title.textContent = pool.name;
-  const small = document.createElement("small");
-  small.textContent = `${pool.cardCount}枚のカード`;
-  info.appendChild(title);
-  info.appendChild(small);
-  info.addEventListener("click", () => {
-    location.href = `pool-detail.html?id=${encodeURIComponent(pool.id)}`;
-  });
-
-  const actions = document.createElement("div");
-  actions.className = "nav-links";
-
-  const renameBtn = document.createElement("button");
-  renameBtn.type = "button";
-  renameBtn.className = "icon-btn";
-  renameBtn.title = "リネーム";
-  renameBtn.textContent = "✎";
-  renameBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    startRename(
-      row,
-      pool.name,
-      async (name) => {
-        await Api.renamePool(pool.id, name);
-        await renderPools();
-      },
-      renderPools
-    );
-  });
-
-  const deleteBtn = document.createElement("button");
-  deleteBtn.type = "button";
-  deleteBtn.className = "icon-btn danger";
-  deleteBtn.title = "削除";
-  deleteBtn.textContent = "🗑";
-  deleteBtn.addEventListener("click", async (e) => {
-    e.stopPropagation();
-    if (!(await showConfirm(await buildPoolDeleteWarning(pool)))) return;
-    await Api.deletePool(pool.id);
-    await renderPools();
-  });
-
-  actions.appendChild(createFavoriteBtn(pool));
-  actions.appendChild(renameBtn);
-  actions.appendChild(deleteBtn);
-
-  const main = document.createElement("div");
-  main.className = "deck-row-main";
-  main.appendChild(dragHandle());
-  main.appendChild(createRowThumb(pool.thumbnailUrl, pool.name));
-  main.appendChild(info);
-
-  row.appendChild(main);
-  row.appendChild(actions);
-  return row;
-}
-
-function createPoolGridItem(pool) {
-  const item = document.createElement("div");
-  item.className = "card-item";
-  item.dataset.id = pool.id;
-
-  const frame = createThumbnailFrame(pool.thumbnailUrl, pool.name, () => {
-    location.href = `pool-detail.html?id=${encodeURIComponent(pool.id)}`;
-  });
-  frame.appendChild(createFavoriteBtn(pool, { overlay: true }));
-
-  item.appendChild(frame);
-
-  const caption = document.createElement("div");
-  caption.className = "card-caption";
-  caption.textContent = pool.name;
-  item.appendChild(caption);
-
-  const sub = document.createElement("div");
-  sub.className = "card-caption cost";
-  sub.textContent = `${pool.cardCount}枚のカード`;
-  item.appendChild(sub);
-
-  const tileActions = document.createElement("div");
-  tileActions.className = "grid-tile-actions";
-
-  const renameBtn = document.createElement("button");
-  renameBtn.type = "button";
-  renameBtn.className = "icon-btn";
-  renameBtn.title = "リネーム";
-  renameBtn.textContent = "✎";
-  renameBtn.addEventListener("click", () => {
-    startCaptionRename(
-      caption,
-      pool.name,
-      async (name) => {
-        await Api.renamePool(pool.id, name);
-        await renderPools();
-      },
-      renderPools
-    );
-  });
-
-  const deleteBtn = document.createElement("button");
-  deleteBtn.type = "button";
-  deleteBtn.className = "icon-btn danger";
-  deleteBtn.title = "削除";
-  deleteBtn.textContent = "🗑";
-  deleteBtn.addEventListener("click", async () => {
-    if (!(await showConfirm(await buildPoolDeleteWarning(pool)))) return;
-    await Api.deletePool(pool.id);
-    await renderPools();
-  });
-
-  tileActions.appendChild(renameBtn);
-  tileActions.appendChild(deleteBtn);
-  item.appendChild(tileActions);
-
-  return item;
-}
-
-makeSortable(poolListEl, {
-  itemSelector: ".deck-row",
-  onReorder: async (order) => {
-    await Api.reorderPools(order);
-    await renderPools();
+const poolList = createItemList({
+  ids: {
+    list: "pool-list",
+    viewToggle: "pool-view-toggle",
+    favoritesBtn: "pool-favorites-only-btn",
+    createBtn: "create-pool-row",
   },
-});
-
-makeSortable(poolListEl, {
-  itemSelector: ".card-item",
-  handleSelector: ".card-frame",
-  axis: "grid",
-  onReorder: async (order) => {
-    await Api.reorderPools(order);
-    await renderPools();
+  keys: { view: "deck-viewer-home-pool-view", favoritesOnly: "deck-viewer-pool-favorites-only" },
+  api: {
+    getAll: Api.getPools,
+    create: () => Api.createPool("新しいカードプール"),
+    update: Api.updatePool,
+    remove: Api.deletePool,
+    reorder: Api.reorderPools,
   },
-});
-
-document.getElementById("create-deck-row").addEventListener("click", async () => {
-  const deck = await Api.saveDeck({ name: "新しいデッキ", cards: [], poolIds: [] });
-  await renderDecks();
-  if (deckViewMode === "grid") {
-    const item = deckListEl.querySelector(`[data-id="${deck.id}"]`);
-    const caption = item && item.querySelector(".card-caption");
-    if (!caption) return;
-    startCaptionRename(
-      caption,
-      deck.name,
-      async (name) => {
-        const full = await Api.getDeck(deck.id);
-        await Api.saveDeck({
-          id: deck.id,
-          name,
-          cards: full.cards,
-          poolIds: full.poolIds || [],
-          thumbnailCardId: full.thumbnailCardId || null,
-        });
-        await renderDecks();
-      },
-      renderDecks
-    );
-    return;
-  }
-  const row = deckListEl.querySelector(`[data-id="${deck.id}"]`);
-  if (!row) return;
-  startRename(
-    row,
-    deck.name,
-    async (name) => {
-      const full = await Api.getDeck(deck.id);
-      await Api.saveDeck({
-        id: deck.id,
-        name,
-        cards: full.cards,
-        poolIds: full.poolIds || [],
-        thumbnailCardId: full.thumbnailCardId || null,
-      });
-      await renderDecks();
-    },
-    renderDecks
-  );
-});
-
-document.getElementById("create-pool-row").addEventListener("click", async () => {
-  const pool = await Api.createPool("新しいカードプール");
-  await renderPools();
-  if (poolViewMode === "grid") {
-    const item = poolListEl.querySelector(`[data-id="${pool.id}"]`);
-    const caption = item && item.querySelector(".card-caption");
-    if (!caption) return;
-    startCaptionRename(
-      caption,
-      pool.name,
-      async (name) => {
-        await Api.renamePool(pool.id, name);
-        await renderPools();
-      },
-      renderPools
-    );
-    return;
-  }
-  const row = poolListEl.querySelector(`[data-id="${pool.id}"]`);
-  if (!row) return;
-  startRename(
-    row,
-    pool.name,
-    async (name) => {
-      await Api.renamePool(pool.id, name);
-      await renderPools();
-    },
-    renderPools
-  );
+  countText: (pool) => `${pool.cardCount}枚のカード`,
+  openUrl: (pool) => `pool-detail.html?id=${encodeURIComponent(pool.id)}`,
+  openOnRowClick: true,
+  rowActions: poolActionButtons,
+  tileActions: poolActionButtons,
+  deleteMessage: buildPoolDeleteWarning,
+  emptyHtml:
+    "まだカードプールがありません。上の「＋ カードプールを作る」から作成するか、<br>「カードプールをインポート」からインポートしてください。",
+  emptyFavoritesHtml: "お気に入りのカードプールがありません。",
 });
 
 // ---- Import a pre-made card pool from GitHub (pool-exports/*.dvpool) ----
@@ -812,30 +461,15 @@ function updateImportYearMenu() {
   if (!years.includes(selectedImportYear)) selectedImportYear = "";
 
   importPoolYearBody.innerHTML = "";
-  const allBtn = document.createElement("button");
-  allBtn.type = "button";
-  allBtn.textContent = "すべての年";
-  allBtn.className = selectedImportYear === "" ? "active" : "";
-  allBtn.addEventListener("click", () => {
-    selectedImportYear = "";
-    importPoolYearMenu.open = false;
-    updateImportYearMenu();
-    renderImportList();
-  });
-  importPoolYearBody.appendChild(allBtn);
-
-  for (const year of years) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = `${year}年`;
-    btn.className = year === selectedImportYear ? "active" : "";
-    btn.addEventListener("click", () => {
-      selectedImportYear = year;
-      importPoolYearMenu.open = false;
-      updateImportYearMenu();
-      renderImportList();
-    });
-    importPoolYearBody.appendChild(btn);
+  for (const year of ["", ...years]) {
+    importPoolYearBody.appendChild(
+      button(year === selectedImportYear ? "active" : "", year ? `${year}年` : "すべての年", () => {
+        selectedImportYear = year;
+        importPoolYearMenu.open = false;
+        updateImportYearMenu();
+        renderImportList();
+      })
+    );
   }
 
   importPoolYearBtnLabel.textContent = selectedImportYear ? `${selectedImportYear}年` : "年";
@@ -860,7 +494,8 @@ async function openImportModal() {
     latestGithubPools = await Api.getGithubPools();
   } catch (err) {
     latestGithubPools = [];
-    importListEl.innerHTML = '<div class="empty-state">GitHubからの取得に失敗しました。</div>';
+    importListEl.innerHTML = "";
+    importListEl.appendChild(el("div", "empty-state", err.message));
     return;
   }
   // リリース日が新しい順(同じ場合の順序は問わない)。releaseが無いものは末尾に回す。
@@ -869,8 +504,17 @@ async function openImportModal() {
   renderImportList();
 }
 
+// インポート/エクスポート画面の1行(名前 + 補足 + 右端のボタン)。
+function createModalRow(name, note, actionBtn) {
+  const row = el("div", "deck-row");
+  const main = el("div", "deck-row-main");
+  main.appendChild(createInfo(name, note));
+  row.append(main, actionBtn);
+  return row;
+}
+
 function renderImportList() {
-  if (!Array.isArray(latestGithubPools) || latestGithubPools.length === 0) {
+  if (latestGithubPools.length === 0) {
     importListEl.innerHTML = '<div class="empty-state">インポートできるカードプールがありません。</div>';
     return;
   }
@@ -887,51 +531,28 @@ function renderImportList() {
 
   importListEl.innerHTML = "";
   for (const item of githubPools) {
-    const row = document.createElement("div");
-    row.className = "deck-row";
-
-    const info = document.createElement("div");
-    info.className = "deck-info";
-    const title = document.createElement("strong");
-    title.textContent = item.poolName;
-    const small = document.createElement("small");
-    const releaseText = formatReleaseDate(item.release);
-    small.textContent = releaseText ? `${releaseText} ・ ${formatFileSize(item.size)}` : formatFileSize(item.size);
-    info.appendChild(title);
-    info.appendChild(small);
-
-    const importBtn = document.createElement("button");
-    importBtn.type = "button";
-    importBtn.className = "btn primary";
-    importBtn.textContent = "インポート";
-    importBtn.addEventListener("click", async () => {
+    const note = [formatReleaseDate(item.release), formatFileSize(item.size)].filter(Boolean).join(" ・ ");
+    const importBtn = button("btn primary", "インポート", async () => {
       importBtn.disabled = true;
       importBtn.textContent = "ダウンロード中...";
       try {
         await Api.importGithubPool(item.name);
         closeImportModal();
-        await renderPools();
+        await poolList.refresh();
       } catch (err) {
-        alert(err.message);
+        showToast(err.message, { type: "error", duration: 6000 });
         importBtn.disabled = false;
         importBtn.textContent = "インポート";
       }
     });
-
-    const main = document.createElement("div");
-    main.className = "deck-row-main";
-    main.appendChild(info);
-
-    row.appendChild(main);
-    row.appendChild(importBtn);
-    importListEl.appendChild(row);
+    importListEl.appendChild(createModalRow(item.poolName, note, importBtn));
   }
 
   lockImportListHeight();
 }
 
-// 表示件数に関わらず常に8件分の縦幅になるよう、実測した1行分の高さ(+行間)を
-// 元に固定する。行の見た目自体は内容によらず一定なので、最初にリストへ実際の
+// 表示件数に関わらず常に同じ縦幅(IMPORT_LIST_VISIBLE_ROWS行分)になるよう、実測した
+// 1行分の高さ(+行間)を元に固定する。行の見た目自体は内容によらず一定なので、最初にリストへ実際の
 // 行が描画されたときに一度だけ測れば十分(検索や年の絞り込みで件数が変わっても
 // 測り直す必要はない)。
 function lockImportListHeight() {
@@ -968,13 +589,9 @@ importPoolFileInput.addEventListener("change", async () => {
   const file = importPoolFileInput.files[0];
   importPoolFileInput.value = "";
   if (!file) return;
-  try {
-    await Api.importPoolZip(file);
-    closeImportModal();
-    await renderPools();
-  } catch (err) {
-    alert(err.message);
-  }
+  await Api.importPoolZip(file);
+  closeImportModal();
+  await poolList.refresh();
 });
 
 // ---- Export a card pool as a downloadable .dvpool file ----
@@ -991,45 +608,26 @@ async function openExportModal() {
   exportModal.hidden = false;
   exportListEl.innerHTML = "読み込み中...";
 
-  const pools = await Api.getPools();
-  if (pools.length === 0) {
-    exportListEl.innerHTML = '<div class="empty-state">カードプールがありません。</div>';
+  let pools;
+  try {
+    pools = await Api.getPools();
+  } catch (err) {
+    exportListEl.innerHTML = "";
+    exportListEl.appendChild(el("div", "empty-state", err.message));
     return;
   }
 
   exportListEl.innerHTML = "";
+  if (pools.length === 0) {
+    exportListEl.appendChild(emptyState("カードプールがありません。"));
+    return;
+  }
   for (const pool of pools) {
-    const row = document.createElement("div");
-    row.className = "deck-row";
-
-    const info = document.createElement("div");
-    info.className = "deck-info";
-    const title = document.createElement("strong");
-    title.textContent = pool.name;
-    const small = document.createElement("small");
-    small.textContent = `${pool.cardCount}枚`;
-    info.appendChild(title);
-    info.appendChild(small);
-
-    const exportBtn = document.createElement("button");
-    exportBtn.type = "button";
-    exportBtn.className = "btn primary";
-    exportBtn.textContent = "エクスポート";
-    exportBtn.addEventListener("click", () => {
-      // The endpoint responds with Content-Disposition: attachment, so
-      // navigating an <a> to it downloads the file without leaving this page.
-      const a = document.createElement("a");
-      a.href = Api.exportPoolZipUrl(pool.id);
-      a.click();
-    });
-
-    const main = document.createElement("div");
-    main.className = "deck-row-main";
-    main.appendChild(info);
-
-    row.appendChild(main);
-    row.appendChild(exportBtn);
-    exportListEl.appendChild(row);
+    // The endpoint responds with Content-Disposition: attachment, so following
+    // this link downloads the file without leaving the page.
+    const exportLink = link("btn primary", "エクスポート", Api.exportPoolZipUrl(pool.id));
+    exportLink.download = ""; // ファイル名はサーバーが付ける
+    exportListEl.appendChild(createModalRow(pool.name, `${pool.cardCount}枚`, exportLink));
   }
 }
 
@@ -1049,19 +647,31 @@ importDeckFileInput.addEventListener("change", async () => {
   const file = importDeckFileInput.files[0];
   importDeckFileInput.value = "";
   if (!file) return;
-  try {
-    await Api.importDeckZip(file);
-    await renderDecks();
-  } catch (err) {
-    alert(err.message);
-  }
+  await Api.importDeckZip(file);
+  // 中のカードは専用の新しいカードプールとして取り込まれるので、両方の一覧を更新する。
+  await Promise.all([deckList.refresh(), poolList.refresh()]);
 });
 
-updateViewToggleUI(poolViewToggle, poolViewMode);
-updateViewToggleUI(deckViewToggle, deckViewMode);
-setActiveTab(activeTab);
-renderDecks();
-renderPools();
+// デッキ編集と画像出力の間で受け渡し中だった未保存の内容は、ホームまで戻った時点で
+// 破棄されたものとして消す(残すと、次に同じデッキを開いたとき古い内容が出てくる)。
+function clearExportDrafts() {
+  for (const key of Object.keys(sessionStorage)) {
+    if (key.startsWith(EXPORT_DRAFT_PREFIX)) sessionStorage.removeItem(key);
+  }
+}
+
+setActiveTab(localStorage.getItem(ACTIVE_TAB_KEY));
+clearExportDrafts();
+deckList.refresh();
+poolList.refresh();
+
+// ブラウザの「戻る」で、前に開いたままの状態から復元された場合は、一覧が古いので取り直す。
+window.addEventListener("pageshow", (e) => {
+  if (!e.persisted) return;
+  clearExportDrafts();
+  deckList.refresh();
+  poolList.refresh();
+});
 
 // ホーム画面右下のクレジット表記のバージョンは、package.jsonの内部バージョンと
 // ズレないようサーバーから取得して埋め込む(index.html側に手書きしない)。

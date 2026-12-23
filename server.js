@@ -44,12 +44,32 @@ const MIME_TO_EXT = {
   "image/png": "png",
 };
 
+// 直接上書きすると、書き込みの途中で落ちた(exeのウィンドウを閉じた等)ときに
+// cards.jsonが途中で切れて全カードが読めなくなる。別名に書き切ってからrenameで
+// 差し替えることで、常に「前の内容」か「新しい内容」のどちらかが残るようにする。
+function writeFileAtomic(file, data) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, data);
+  try {
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    // Windowsでは、ウイルス対策ソフト等が対象ファイルを開いている瞬間だけ
+    // renameがEPERM/EBUSYで失敗することがある。保存できないよりは直接書く。
+    fs.writeFileSync(file, data);
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function writeJson(file, value) {
+  writeFileAtomic(file, JSON.stringify(value, null, 2) + "\n");
+}
+
 function readCards() {
   return JSON.parse(fs.readFileSync(CARDS_FILE, "utf8"));
 }
 
 function writeCards(cards) {
-  fs.writeFileSync(CARDS_FILE, JSON.stringify(cards, null, 2) + "\n");
+  writeJson(CARDS_FILE, cards);
 }
 
 function readPools() {
@@ -57,7 +77,11 @@ function readPools() {
 }
 
 function writePools(pools) {
-  fs.writeFileSync(POOLS_FILE, JSON.stringify(pools, null, 2) + "\n");
+  writeJson(POOLS_FILE, pools);
+}
+
+function imageFile(id, ext) {
+  return path.join(IMAGES_DIR, `${id}.${ext}`);
 }
 
 // Deck ids arrive straight from the URL (/api/decks/:id) and get turned into a
@@ -84,7 +108,7 @@ function writeDeck(deck) {
   // Ids written here are always server-generated (see POST /api/decks), so an
   // invalid one means a bug upstream rather than bad input -- fail loudly.
   if (!file) throw new Error(`不正なデッキIDです: ${deck.id}`);
-  fs.writeFileSync(file, JSON.stringify(deck, null, 2) + "\n");
+  writeJson(file, deck);
 }
 
 function listDecks() {
@@ -94,13 +118,41 @@ function listDecks() {
     .map((f) => JSON.parse(fs.readFileSync(path.join(DECKS_DIR, f), "utf8")));
 }
 
-function nextDeckOrder() {
-  const decks = listDecks();
+function nextDeckOrder(decks) {
   return decks.reduce((max, d) => Math.max(max, typeof d.order === "number" ? d.order : 0), 0) + 1;
 }
 
+function orderOf(item) {
+  return typeof item.order === "number" ? item.order : 0;
+}
+
 function nextCardOrder(cards) {
-  return cards.reduce((max, c) => Math.max(max, typeof c.order === "number" ? c.order : 0), 0) + 1;
+  return cards.reduce((max, c) => Math.max(max, orderOf(c)), 0) + 1;
+}
+
+// 並び替えAPIの共通処理。画面側は絞り込み中(「お気に入りのみ表示」やカードの
+// 絞り込み)だと見えているものの並びしか知らないので、一部のIDだけでも受け付け、
+// 「それらが今占めている位置」の中だけで入れ替える(見えていないものは動かさない)。
+// 知らないID・重複したIDが混じっていたらnull。
+function mergeOrder(currentIds, order) {
+  if (!Array.isArray(order)) return null;
+  const listed = new Set(order);
+  const known = new Set(currentIds);
+  if (listed.size !== order.length || !order.every((id) => known.has(id))) return null;
+  let next = 0;
+  return currentIds.map((id) => (listed.has(id) ? order[next++] : id));
+}
+
+// リクエストボディの値は型が保証されない(数値が来ることもある)ので、
+// 必ずこれを通してから保存する。
+function toText(value) {
+  return value === undefined || value === null ? "" : String(value).trim();
+}
+
+function toNumberOrNull(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
 // Appends " (1)", " (2)", ... until `desired` no longer collides with anything
@@ -162,6 +214,9 @@ app.get("/api/version", (req, res) => {
 // 叩くのは無駄なので短いTTLでキャッシュする。
 let latestReleaseCache = null; // { fetchedAt, data: { tagName, url } | null }
 const LATEST_RELEASE_CACHE_TTL = 60 * 60 * 1000; // 1時間
+// 一覧やリリース情報のような小さい取得の上限。これが無いと、回線が半端に
+// 切れているときに画面が「読み込み中...」のまま数分固まる。
+const GITHUB_FETCH_TIMEOUT = 15 * 1000;
 
 app.get("/api/latest-release", async (req, res) => {
   if (latestReleaseCache && Date.now() - latestReleaseCache.fetchedAt < LATEST_RELEASE_CACHE_TTL) {
@@ -170,6 +225,7 @@ app.get("/api/latest-release", async (req, res) => {
   try {
     const releaseRes = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       headers: { "User-Agent": "deck-viewer", Accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT),
     });
     if (!releaseRes.ok) throw new Error(`release fetch failed: ${releaseRes.status}`);
     const json = await releaseRes.json();
@@ -193,18 +249,23 @@ function cardImageUrl(card) {
 
 app.get("/api/pools", (req, res) => {
   const pools = readPools();
-  const cards = readCards();
+  const counts = new Map();
+  const cardsById = new Map();
+  for (const card of readCards()) {
+    counts.set(card.poolId, (counts.get(card.poolId) || 0) + 1);
+    cardsById.set(card.id, card);
+  }
   res.json(
     pools.map((p) => ({
       ...p,
-      cardCount: cards.filter((c) => c.poolId === p.id).length,
-      thumbnailUrl: cardImageUrl(cards.find((c) => c.id === p.thumbnailCardId)),
+      cardCount: counts.get(p.id) || 0,
+      thumbnailUrl: cardImageUrl(cardsById.get(p.thumbnailCardId)),
     }))
   );
 });
 
 app.post("/api/pools", (req, res) => {
-  const name = (req.body.name || "").trim();
+  const name = toText(req.body.name);
   if (!name) {
     return res.status(400).json({ error: "カードプール名は必須です" });
   }
@@ -227,7 +288,7 @@ app.patch("/api/pools/:id", (req, res) => {
   if (!pool) return res.status(404).json({ error: "カードプールが見つかりません" });
 
   if (req.body.name !== undefined) {
-    const name = (req.body.name || "").trim();
+    const name = toText(req.body.name);
     if (!name) {
       return res.status(400).json({ error: "カードプール名は必須です" });
     }
@@ -268,16 +329,11 @@ app.patch("/api/pools/:id", (req, res) => {
 });
 
 app.post("/api/pools/reorder", (req, res) => {
-  const { order } = req.body;
-  if (!Array.isArray(order)) {
-    return res.status(400).json({ error: "orderは配列である必要があります" });
-  }
   const pools = readPools();
-  if (order.length !== pools.length || !order.every((id) => pools.some((p) => p.id === id))) {
-    return res.status(400).json({ error: "orderには全てのカードプールIDを過不足なく含めてください" });
-  }
-  const byId = Object.fromEntries(pools.map((p) => [p.id, p]));
-  writePools(order.map((id) => byId[id]));
+  const merged = mergeOrder(pools.map((p) => p.id), req.body.order);
+  if (!merged) return res.status(400).json({ error: "並び順の指定が不正です" });
+  const byId = new Map(pools.map((p) => [p.id, p]));
+  writePools(merged.map((id) => byId.get(id)));
   res.status(204).end();
 });
 
@@ -287,15 +343,13 @@ app.delete("/api/pools/:id", (req, res) => {
   if (!pool) return res.status(404).json({ error: "カードプールが見つかりません" });
 
   const cards = readCards();
-  const remainingCards = cards.filter((c) => c.poolId !== req.params.id);
-  const removedCards = cards.filter((c) => c.poolId === req.params.id);
-  for (const card of removedCards) {
-    const file = path.join(IMAGES_DIR, `${card.id}.${card.imageExt}`);
-    if (fs.existsSync(file)) fs.unlinkSync(file);
-    deleteOricardState(card.id);
+  // DBを先に更新する。画像の削除で失敗しても、残るのは誰も参照しない
+  // ファイルだけで済む(逆順だと画像の無いカードが残る)。
+  writeCards(cards.filter((c) => c.poolId !== pool.id));
+  writePools(pools.filter((p) => p.id !== pool.id));
+  for (const card of cards) {
+    if (card.poolId === pool.id) deleteCardFiles(card);
   }
-  writeCards(remainingCards);
-  writePools(pools.filter((p) => p.id !== req.params.id));
   res.status(204).end();
 });
 
@@ -341,51 +395,107 @@ function normalizeAttribute(attribute) {
   return arr.filter((a) => typeof a === "string" && a.trim()).map((a) => a.trim());
 }
 
-function readManifest(folder) {
-  const manifestFile = path.join(folder, "manifest.json");
+// ファイルが無ければ空オブジェクト、JSONとして壊れていればnull。
+function readManifest(folder, fileName) {
+  const manifestFile = path.join(folder, fileName);
   if (!fs.existsSync(manifestFile)) return {};
   try {
-    return JSON.parse(fs.readFileSync(manifestFile, "utf8"));
+    // メモ帳などで手直しするとBOMが付くことがあるので外してから読む
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8").replace(/^\uFEFF/, ""));
+    return manifest && typeof manifest === "object" ? manifest : null;
   } catch (err) {
     return null;
   }
 }
 
-// Explicit manifest.cards wins (lets you pick cardName/order/cost/color/parallel
-// by hand); otherwise every image file found in images/ is used, sorted by
-// filename, with everything else left at its default (unknown from a filename
-// alone).
+// ---- カードレコード ⇔ manifest(.dvpool / .dvdeck共通)の変換 ----
 //
-// `name` (the app's internal identifier -- shown as a fallback caption, used
-// for CARD-001-style auto-numbering and parallel-print detection) is always
-// derived from the image filename, never from manifest.cards[].name. That
-// field instead populates `cardName`, the real/display card name -- earlier
-// manifests used `name` for both roles at once, but once a manifest can also
-// carry a genuine display name (rarity/ap/bp/attribute/generatedEnergy/effect
-// packs), those two things need to be kept separate.
-function resolveManifestCards(folder, manifest) {
+// 書き出しと読み込みで項目がズレると「往復したら値が消えた」になるので、
+// カードの項目を増やすときは必ずこの2つの関数を両方直すこと。
+//
+// manifestの`name`は表示用のカード名(アプリ内のcardName)。アプリ内のname
+// (カード番号)は`code`から、`code`が無いファイル(配布中の.dvpoolは全てこちら)
+// では画像ファイル名から取る。
+
+function cardToManifest(card, imageName) {
+  return {
+    code: card.name || "",
+    name: card.cardName || "",
+    cost: card.cost ?? null,
+    color: card.color || "",
+    parallel: Boolean(card.parallel),
+    type: normalizeCardType(card.type),
+    trigger: normalizeTrigger(card.trigger),
+    rarity: card.rarity || "",
+    ap: typeof card.ap === "number" ? card.ap : null,
+    bp: card.bp || "",
+    attribute: Array.isArray(card.attribute) ? card.attribute : [],
+    generatedEnergy: card.generatedEnergy || "",
+    effect: card.effect || "",
+    image: imageName,
+  };
+}
+
+function manifestToCard(item) {
+  return {
+    name: toText(item.code) || defaultNameFromImage(item.image),
+    cardName: toText(item.name),
+    cost: toNumberOrNull(item.cost),
+    color: toText(item.color),
+    parallel: Boolean(item.parallel),
+    type: normalizeCardType(item.type),
+    trigger: normalizeTrigger(item.trigger),
+    rarity: toText(item.rarity),
+    ap: toNumberOrNull(item.ap),
+    bp: toText(item.bp),
+    attribute: normalizeAttribute(item.attribute),
+    generatedEnergy: toText(item.generatedEnergy),
+    effect: toText(item.effect),
+  };
+}
+
+// 書き出すzipの中での画像ファイル名。カード番号をそのまま使う(`code`を知らない
+// 旧バージョンで開いても番号が残るように)。ファイル名に使えない文字は置き換え、
+// 重複したら連番を付ける。
+function exportImageName(card, usedNames) {
+  const safe = toText(card.name)
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+    .slice(0, 100)
+    .replace(/[. ]+$/, "");
+  const base = safe || card.id;
+  let name = base;
+  for (let n = 2; usedNames.has(name.toLowerCase()); n++) name = `${base}_${n}`;
+  usedNames.add(name.toLowerCase());
+  return `${name}.${card.imageExt}`;
+}
+
+// カードの画像をzipに足し、manifestのcards配列に入れる要素を返す。
+// 画像ファイルが無いカード(参照切れ)は飛ばす。
+function addCardToZip(zip, card, usedNames) {
+  if (!card || !card.imageExt) return null;
+  const srcImage = imageFile(card.id, card.imageExt);
+  if (!fs.existsSync(srcImage)) return null;
+  const imageName = exportImageName(card, usedNames);
+  zip.addFile(`images/${imageName}`, fs.readFileSync(srcImage));
+  // png/jpegは既に圧縮済みで、deflateし直しても縮まず時間だけかかる。
+  zip.getEntry(`images/${imageName}`).header.method = 0; // 0 = 無圧縮で格納
+  return cardToManifest(card, imageName);
+}
+
+function sendZip(res, zip, filename) {
+  res.set({
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+  });
+  res.send(zip.toBuffer());
+}
+
+// Explicit manifest.cards wins (lets you pick order/cost/color/... by hand);
+// otherwise every image file found in images/ is used, sorted by filename,
+// with everything else left at its default (unknown from a filename alone).
+function listManifestCards(folder, manifest) {
   if (Array.isArray(manifest.cards)) {
-    return manifest.cards
-      .filter((item) => item && item.image)
-      .map((item) => ({
-        image: item.image,
-        name: defaultNameFromImage(item.image),
-        cardName: (item.name && String(item.name).trim()) || "",
-        cost: item.cost ?? null,
-        color: (item.color && String(item.color).trim()) || "",
-        parallel: Boolean(item.parallel),
-        type: normalizeCardType(item.type),
-        trigger: normalizeTrigger(item.trigger),
-        rarity: (item.rarity && String(item.rarity).trim()) || "",
-        ap: typeof item.ap === "number" ? item.ap : null,
-        bp: item.bp !== undefined && item.bp !== null ? String(item.bp).trim() : "",
-        attribute: normalizeAttribute(item.attribute),
-        generatedEnergy:
-          item.generatedEnergy !== undefined && item.generatedEnergy !== null
-            ? String(item.generatedEnergy).trim()
-            : "",
-        effect: (item.effect && String(item.effect).trim()) || "",
-      }));
+    return manifest.cards.filter((item) => item && typeof item.image === "string" && item.image);
   }
   const imagesFolder = path.join(folder, "images");
   if (!fs.existsSync(imagesFolder)) return [];
@@ -393,29 +503,14 @@ function resolveManifestCards(folder, manifest) {
     .readdirSync(imagesFolder)
     .filter((f) => /\.(png|jpe?g)$/i.test(f))
     .sort()
-    .map((image) => ({
-      image,
-      name: defaultNameFromImage(image),
-      cardName: "",
-      cost: null,
-      color: "",
-      parallel: false,
-      type: "",
-      trigger: "",
-      rarity: "",
-      ap: null,
-      bp: "",
-      attribute: [],
-      generatedEnergy: "",
-      effect: "",
-    }));
+    .map((image) => ({ image }));
 }
 
-// Shared by the GitHub-hosted .dvpool import and the user-facing local-file
-// zip import below -- both end up with a manifest + an images/ folder on
-// disk (extracted to a temp dir first), so the actual pool/card-creation
-// logic is identical either way.
-function importPoolFromFolder(folder, manifest, manifestCards, desiredName) {
+// 展開済みフォルダのカードを、新しいカードプールとして取り込む(.dvpoolと
+// .dvdeckの両方で使う)。戻り値のcardsは[{ item, card }](manifestの要素と
+// 作られたカード)。取り込める画像が1枚も無ければ何も書き込まずnullを返す。
+function importCardsAsPool(folder, manifest, desiredName) {
+  const items = listManifestCards(folder, manifest);
   const pools = readPools();
   const newPool = {
     id: uniqueId("pool", new Set(pools.map((p) => p.id))),
@@ -424,15 +519,15 @@ function importPoolFromFolder(folder, manifest, manifestCards, desiredName) {
     thumbnailCardId: null,
     createdAt: new Date().toISOString(),
   };
-  pools.push(newPool);
 
   const cards = readCards();
   const takenCardIds = new Set(cards.map((c) => c.id));
   let order = nextCardOrder(cards);
   const imagesFolder = path.join(folder, "images");
-  let imported = 0;
-  manifestCards.forEach((item) => {
-    // item.image comes from the imported file's own manifest.json, so it's
+  const thumbnailName = typeof manifest.thumbnail === "string" ? path.basename(manifest.thumbnail) : null;
+  const imported = [];
+  for (const item of items) {
+    // item.image comes from the imported file's own manifest, so it's
     // untrusted: "../../../<something>" would otherwise read a file from
     // outside the extracted folder and republish it under /images. Exports
     // only ever write flat filenames here, so collapsing to the basename
@@ -440,43 +535,56 @@ function importPoolFromFolder(folder, manifest, manifestCards, desiredName) {
     // manifest from planting a non-image into that served directory.
     const imageName = path.basename(item.image);
     const ext = path.extname(imageName).slice(1).toLowerCase();
-    if (!Object.values(MIME_TO_EXT).includes(ext === "jpeg" ? "jpg" : ext)) return;
+    if (!["png", "jpg", "jpeg"].includes(ext)) continue;
     const srcImage = path.join(imagesFolder, imageName);
-    if (!fs.existsSync(srcImage)) return;
+    if (!fs.existsSync(srcImage)) continue;
     const id = uniqueId("card", takenCardIds);
     takenCardIds.add(id);
-    fs.writeFileSync(path.join(IMAGES_DIR, `${id}.${ext}`), fs.readFileSync(srcImage));
-    cards.push({
+    fs.writeFileSync(imageFile(id, ext), fs.readFileSync(srcImage));
+    const card = {
       id,
-      name: item.name,
-      cardName: item.cardName || "",
-      cost: item.cost,
-      color: item.color,
-      parallel: item.parallel,
-      type: item.type,
-      trigger: item.trigger,
-      rarity: item.rarity || "",
-      ap: item.ap ?? null,
-      bp: item.bp || "",
-      attribute: item.attribute || [],
-      generatedEnergy: item.generatedEnergy || "",
-      effect: item.effect || "",
+      ...manifestToCard({ ...item, image: imageName }),
       poolId: newPool.id,
       imageExt: ext,
       order: order++,
       createdAt: new Date().toISOString(),
-    });
-    // Compared as basenames too, so the thumbnail still resolves after the
-    // sanitizing above (both sides come from the same manifest).
-    if (manifest.thumbnail && imageName === path.basename(manifest.thumbnail)) {
-      newPool.thumbnailCardId = id;
-    }
-    imported++;
-  });
+    };
+    cards.push(card);
+    imported.push({ item, card });
+    if (imageName === thumbnailName) newPool.thumbnailCardId = id;
+  }
+  if (imported.length === 0) return null;
+
+  pools.push(newPool);
   writePools(pools);
   writeCards(cards);
+  return { pool: newPool, cards: imported };
+}
 
-  return { pool: newPool, cardCount: imported };
+// zipのBufferを一時フォルダに展開してfnに渡し、終わったら必ず片付ける。
+// 壊れたzipならfnを呼ばずに400を返す。
+function withExtractedZip(buffer, res, fn) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-import-"));
+  try {
+    try {
+      new AdmZip(buffer).extractAllTo(tempDir, true);
+    } catch (err) {
+      return res.status(400).json({ error: "ファイルの読み込みに失敗しました" });
+    }
+    return fn(tempDir);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function importPoolZip(buffer, res, { name, fallbackName }) {
+  return withExtractedZip(buffer, res, (folder) => {
+    const manifest = readManifest(folder, "manifest.json");
+    if (!manifest) return res.status(400).json({ error: "manifest.jsonの形式が不正です" });
+    const result = importCardsAsPool(folder, manifest, toText(name) || toText(manifest.poolName) || fallbackName);
+    if (!result) return res.status(400).json({ error: "インポートできる画像が見つかりません" });
+    res.status(201).json({ pool: result.pool, cardCount: result.cards.length });
+  });
 }
 
 const GITHUB_DVPOOL_NAME = /^[A-Za-z0-9._-]+\.dvpool$/;
@@ -495,7 +603,10 @@ async function listGithubPools() {
     return githubPoolListCache.pools;
   }
   const indexUrl = `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/pool-exports/index.json`;
-  const res = await fetch(indexUrl, { headers: { "User-Agent": "deck-viewer" } });
+  const res = await fetch(indexUrl, {
+    headers: { "User-Agent": "deck-viewer" },
+    signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT),
+  });
   if (!res.ok) throw new Error(`index fetch failed: ${res.status}`);
   const entries = await res.json();
   const pools = (Array.isArray(entries) ? entries : [])
@@ -514,134 +625,67 @@ app.get("/api/github-pools", async (req, res) => {
   try {
     res.json(await listGithubPools());
   } catch (err) {
+    // 一時的につながらないだけなら、少し古くても前回の一覧を出す方がよい。
+    if (githubPoolListCache) return res.json(githubPoolListCache.pools);
     res.status(502).json({ error: "GitHubからの取得に失敗しました" });
   }
 });
 
 app.post("/api/github-pools/import", async (req, res) => {
-  const name = req.body && req.body.fileName;
-  if (!name || !GITHUB_DVPOOL_NAME.test(name)) {
+  const fileName = req.body.fileName;
+  if (typeof fileName !== "string" || !GITHUB_DVPOOL_NAME.test(fileName)) {
     return res.status(400).json({ error: "不正なファイル名です" });
   }
 
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-github-pool-"));
+  let buffer;
   try {
-    const rawUrl = `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/pool-exports/${name}`;
+    const rawUrl = `https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/pool-exports/${fileName}`;
     const fileRes = await fetch(rawUrl, { headers: { "User-Agent": "deck-viewer" } });
-    if (!fileRes.ok) {
-      return res.status(502).json({ error: "GitHubからのダウンロードに失敗しました" });
-    }
-    const buffer = Buffer.from(await fileRes.arrayBuffer());
-    try {
-      new AdmZip(buffer).extractAllTo(tempDir, true);
-    } catch (err) {
-      return res.status(400).json({ error: "ファイルの読み込みに失敗しました" });
-    }
-    const manifest = readManifest(tempDir);
-    if (manifest === null) {
-      return res.status(400).json({ error: "manifest.jsonの形式が不正です" });
-    }
-    const manifestCards = resolveManifestCards(tempDir, manifest);
-    if (manifestCards.length === 0) {
-      return res.status(400).json({ error: "インポートできる画像が見つかりません" });
-    }
-    const poolName =
-      (req.body && req.body.name && req.body.name.trim()) || manifest.poolName || path.basename(name, ".dvpool");
-    res.status(201).json(importPoolFromFolder(tempDir, manifest, manifestCards, poolName));
+    if (!fileRes.ok) throw new Error(`download failed: ${fileRes.status}`);
+    buffer = Buffer.from(await fileRes.arrayBuffer());
   } catch (err) {
-    res.status(502).json({ error: "GitHubからのダウンロードに失敗しました" });
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    return res.status(502).json({ error: "GitHubからのダウンロードに失敗しました" });
+  }
+  // ここから先の失敗(ディスク容量不足など)はダウンロードの問題ではないので、
+  // 上のtryには含めず末尾の共通エラーハンドラに任せる。
+  try {
+    importPoolZip(buffer, res, { name: req.body.name, fallbackName: path.basename(fileName, ".dvpool") });
+  } catch (err) {
+    sendError(err, res);
   }
 });
 
 // ---- Card pool export/import as a downloadable .dvpool file ----
 //
-// A raw pool-exports/<id>/ folder isn't something you'd want to hand someone
-// to download directly (a bare folder full of loose files), so this zips the
-// same manifest.json + images/ structure into one file instead -- .dvpool is
-// just a renamed .zip, not a real distinct format, but keeps it from being
-// mistaken for a generic archive the OS might try to "helpfully" auto-extract.
+// .dvpool is just a renamed .zip (manifest.json + images/), not a real distinct
+// format -- the extension keeps it from being mistaken for a generic archive
+// the OS might try to "helpfully" auto-extract.
 
 app.get("/api/pools/:id/export-zip", (req, res) => {
   const pool = readPools().find((p) => p.id === req.params.id);
   if (!pool) return res.status(404).json({ error: "カードプールが見つかりません" });
 
+  const zip = new AdmZip();
+  const usedNames = new Set();
+  const manifestCards = [];
+  let thumbnail = null;
   const cards = readCards()
     .filter((c) => c.poolId === pool.id)
-    .sort((a, b) => (typeof a.order === "number" ? a.order : 0) - (typeof b.order === "number" ? b.order : 0));
-
-  const zip = new AdmZip();
-  const manifestCards = [];
-  let thumbnailImage = null;
+    .sort((a, b) => orderOf(a) - orderOf(b));
   for (const card of cards) {
-    const srcImage = path.join(IMAGES_DIR, `${card.id}.${card.imageExt}`);
-    if (!fs.existsSync(srcImage)) continue;
-    const imageName = `${card.id}.${card.imageExt}`;
-    zip.addFile(`images/${imageName}`, fs.readFileSync(srcImage));
-    // manifest.json's "name" key round-trips through cardName, not the app's
-    // internal name/identifier -- see resolveManifestCards for why (import
-    // always re-derives that identifier from the image filename instead).
-    manifestCards.push({
-      name: card.cardName || "",
-      cost: card.cost,
-      color: card.color || "",
-      parallel: Boolean(card.parallel),
-      type: normalizeCardType(card.type),
-      trigger: normalizeTrigger(card.trigger),
-      rarity: card.rarity || "",
-      ap: typeof card.ap === "number" ? card.ap : null,
-      bp: card.bp || "",
-      attribute: Array.isArray(card.attribute) ? card.attribute : [],
-      generatedEnergy: card.generatedEnergy || "",
-      effect: card.effect || "",
-      image: imageName,
-    });
-    if (card.id === pool.thumbnailCardId) thumbnailImage = imageName;
+    const entry = addCardToZip(zip, card, usedNames);
+    if (!entry) continue;
+    manifestCards.push(entry);
+    if (card.id === pool.thumbnailCardId) thumbnail = entry.image;
   }
-  const manifest = {
-    poolName: pool.name,
-    thumbnail: thumbnailImage,
-    exportedAt: new Date().toISOString(),
-    cards: manifestCards,
-  };
+  const manifest = { poolName: pool.name, thumbnail, exportedAt: new Date().toISOString(), cards: manifestCards };
   zip.addFile("manifest.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n"));
-
-  const filename = `${pool.name}.dvpool`;
-  res.set({
-    "Content-Type": "application/octet-stream",
-    "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
-  });
-  res.send(zip.toBuffer());
+  sendZip(res, zip, `${pool.name}.dvpool`);
 });
 
 app.post("/api/pools/import-zip", uploadZip.single("file"), (req, res) => {
   if (!req.file) return res.status(400).json({ error: "ファイルが送信されていません" });
-
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-pool-import-"));
-  try {
-    const zip = new AdmZip(req.file.buffer);
-    zip.extractAllTo(tempDir, true);
-  } catch (err) {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    return res.status(400).json({ error: "エクスポートファイルの読み込みに失敗しました" });
-  }
-
-  try {
-    const manifest = readManifest(tempDir);
-    if (manifest === null) {
-      return res.status(400).json({ error: "manifest.jsonの形式が不正です" });
-    }
-    const manifestCards = resolveManifestCards(tempDir, manifest);
-    if (manifestCards.length === 0) {
-      return res.status(400).json({ error: "インポートできる画像が見つかりません" });
-    }
-    const poolName =
-      (req.body && req.body.name && req.body.name.trim()) || manifest.poolName || "インポートしたカードプール";
-    res.status(201).json(importPoolFromFolder(tempDir, manifest, manifestCards, poolName));
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  }
+  importPoolZip(req.file.buffer, res, { name: req.body.name, fallbackName: "インポートしたカードプール" });
 });
 
 // ---- Cards ----
@@ -651,31 +695,12 @@ app.get("/api/cards", (req, res) => {
   if (req.query.poolId) {
     cards = cards.filter((c) => c.poolId === req.query.poolId);
   }
-  cards = [...cards].sort(
-    (a, b) => (typeof a.order === "number" ? a.order : 0) - (typeof b.order === "number" ? b.order : 0)
-  );
+  cards.sort((a, b) => orderOf(a) - orderOf(b));
   res.json(cards);
 });
 
 app.post("/api/cards", upload.single("image"), (req, res) => {
-  const {
-    name,
-    cardName,
-    cost,
-    poolId,
-    color,
-    parallel,
-    type,
-    trigger,
-    rarity,
-    ap,
-    bp,
-    attribute,
-    generatedEnergy,
-    effect,
-    unedited,
-  } = req.body;
-
+  const { poolId, parallel, unedited } = req.body;
   if (!poolId) {
     return res.status(400).json({ error: "カードプールを選択してください" });
   }
@@ -693,23 +718,23 @@ app.post("/api/cards", upload.single("image"), (req, res) => {
 
   const cards = readCards();
   const id = uniqueId("card", new Set(cards.map((c) => c.id)));
-  fs.writeFileSync(path.join(IMAGES_DIR, `${id}.${ext}`), req.file.buffer);
+  fs.writeFileSync(imageFile(id, ext), req.file.buffer);
 
   const card = {
     id,
-    name: (name || "").trim(),
-    cardName: (cardName || "").trim(),
-    cost: cost === undefined || cost === "" ? null : Number(cost),
-    color: (color || "").trim(),
+    name: toText(req.body.name),
+    cardName: toText(req.body.cardName),
+    cost: toNumberOrNull(req.body.cost),
+    color: toText(req.body.color),
     parallel: parallel === true || parallel === "true",
-    type: normalizeCardType(type),
-    trigger: normalizeTrigger(trigger),
-    rarity: (rarity || "").trim(),
-    ap: ap === undefined || ap === "" ? null : Number(ap),
-    bp: (bp || "").trim(),
-    attribute: normalizeAttribute(attribute),
-    generatedEnergy: (generatedEnergy || "").trim(),
-    effect: (effect || "").trim(),
+    type: normalizeCardType(req.body.type),
+    trigger: normalizeTrigger(req.body.trigger),
+    rarity: toText(req.body.rarity),
+    ap: toNumberOrNull(req.body.ap),
+    bp: toText(req.body.bp),
+    attribute: normalizeAttribute(req.body.attribute),
+    generatedEnergy: toText(req.body.generatedEnergy),
+    effect: toText(req.body.effect),
     // 複数枚追加フロー(画像だけ登録し、情報入力は後回し)で作られたカードにだけ
     // 立つフラグ。「1枚追加」経由なら常にfalse(そちらは毎回このフォームを
     // 経由するため、情報が空でも「未編集」扱いにはしない)。
@@ -724,6 +749,23 @@ app.post("/api/cards", upload.single("image"), (req, res) => {
   res.status(201).json(card);
 });
 
+// PATCHで書き換えられる項目と、保存前の正規化。
+const CARD_PATCH_FIELDS = {
+  name: toText,
+  cardName: toText,
+  cost: toNumberOrNull,
+  color: toText,
+  parallel: Boolean,
+  type: normalizeCardType,
+  trigger: normalizeTrigger,
+  rarity: toText,
+  ap: toNumberOrNull,
+  bp: toText,
+  attribute: normalizeAttribute,
+  generatedEnergy: toText,
+  effect: toText,
+};
+
 app.patch("/api/cards/:id", (req, res) => {
   const cards = readCards();
   const card = cards.find((c) => c.id === req.params.id);
@@ -733,44 +775,8 @@ app.patch("/api/cards/:id", (req, res) => {
   // ため、到達した時点で「未編集」ではなくなったとみなしてよい。
   card.unedited = false;
 
-  if (req.body.name !== undefined) {
-    card.name = (req.body.name || "").trim();
-  }
-  if (req.body.cardName !== undefined) {
-    card.cardName = (req.body.cardName || "").trim();
-  }
-  if (req.body.cost !== undefined) {
-    card.cost = req.body.cost === "" || req.body.cost === null ? null : Number(req.body.cost);
-  }
-  if (req.body.color !== undefined) {
-    card.color = (req.body.color || "").trim();
-  }
-  if (req.body.parallel !== undefined) {
-    card.parallel = Boolean(req.body.parallel);
-  }
-  if (req.body.type !== undefined) {
-    card.type = normalizeCardType(req.body.type);
-  }
-  if (req.body.trigger !== undefined) {
-    card.trigger = normalizeTrigger(req.body.trigger);
-  }
-  if (req.body.rarity !== undefined) {
-    card.rarity = (req.body.rarity || "").trim();
-  }
-  if (req.body.ap !== undefined) {
-    card.ap = req.body.ap === "" || req.body.ap === null ? null : Number(req.body.ap);
-  }
-  if (req.body.bp !== undefined) {
-    card.bp = (req.body.bp || "").trim();
-  }
-  if (req.body.attribute !== undefined) {
-    card.attribute = normalizeAttribute(req.body.attribute);
-  }
-  if (req.body.generatedEnergy !== undefined) {
-    card.generatedEnergy = (req.body.generatedEnergy || "").trim();
-  }
-  if (req.body.effect !== undefined) {
-    card.effect = (req.body.effect || "").trim();
+  for (const [field, normalize] of Object.entries(CARD_PATCH_FIELDS)) {
+    if (req.body[field] !== undefined) card[field] = normalize(req.body[field]);
   }
   writeCards(cards);
   res.json(card);
@@ -788,9 +794,11 @@ app.post("/api/cards/:id/image", upload.single("image"), (req, res) => {
     return res.status(400).json({ error: `対応していない画像形式です: ${req.file.mimetype}` });
   }
 
-  const oldFile = path.join(IMAGES_DIR, `${card.id}.${card.imageExt}`);
-  if (fs.existsSync(oldFile)) fs.unlinkSync(oldFile);
-  fs.writeFileSync(path.join(IMAGES_DIR, `${card.id}.${ext}`), req.file.buffer);
+  // 新しい画像を書き終えてから古い方を消す(逆だと書き込み失敗時に両方失う)。
+  const oldFile = imageFile(card.id, card.imageExt);
+  const newFile = imageFile(card.id, ext);
+  writeFileAtomic(newFile, req.file.buffer);
+  if (oldFile !== newFile) fs.rmSync(oldFile, { force: true });
   card.imageExt = ext;
   // 画像URL(/images/<id>.<ext>)はファイル名が変わらないので、差し替えても
   // ブラウザがキャッシュした古い画像を表示し続けてしまう。更新時刻を持たせて
@@ -801,17 +809,15 @@ app.post("/api/cards/:id/image", upload.single("image"), (req, res) => {
 });
 
 app.post("/api/cards/reorder", (req, res) => {
-  const { order } = req.body;
-  if (!Array.isArray(order)) {
-    return res.status(400).json({ error: "orderは配列である必要があります" });
-  }
   const cards = readCards();
-  const byId = Object.fromEntries(cards.map((c) => [c.id, c]));
-  if (!order.every((id) => byId[id])) {
-    return res.status(400).json({ error: "指定されたカードが見つかりません" });
-  }
-  order.forEach((id, index) => {
-    byId[id].order = index;
+  const listed = new Set(Array.isArray(req.body.order) ? req.body.order : []);
+  const poolIds = new Set(cards.filter((c) => listed.has(c.id)).map((c) => c.poolId));
+  const siblings = cards.filter((c) => poolIds.has(c.poolId)).sort((a, b) => orderOf(a) - orderOf(b));
+  const merged = mergeOrder(siblings.map((c) => c.id), req.body.order);
+  if (!merged) return res.status(400).json({ error: "並び順の指定が不正です" });
+  const byId = new Map(siblings.map((c) => [c.id, c]));
+  merged.forEach((id, index) => {
+    byId.get(id).order = index;
   });
   writeCards(cards);
   res.status(204).end();
@@ -822,10 +828,8 @@ app.delete("/api/cards/:id", (req, res) => {
   const card = cards.find((c) => c.id === req.params.id);
   if (!card) return res.status(404).json({ error: "カードが見つかりません" });
 
-  const file = path.join(IMAGES_DIR, `${card.id}.${card.imageExt}`);
-  if (fs.existsSync(file)) fs.unlinkSync(file);
-  deleteOricardState(card.id);
-  writeCards(cards.filter((c) => c.id !== req.params.id));
+  writeCards(cards.filter((c) => c.id !== card.id));
+  deleteCardFiles(card);
   res.status(204).end();
 });
 
@@ -841,9 +845,11 @@ function oricardStateFile(id) {
   return path.join(ORICARD_STATES_DIR, `${id}.json`);
 }
 
-function deleteOricardState(id) {
-  const file = oricardStateFile(id);
-  if (file && fs.existsSync(file)) fs.unlinkSync(file);
+// カード本体(cards.json)以外に持っているファイルを消す。
+function deleteCardFiles(card) {
+  fs.rmSync(imageFile(card.id, card.imageExt), { force: true });
+  const stateFile = oricardStateFile(card.id);
+  if (stateFile) fs.rmSync(stateFile, { force: true });
 }
 
 app.get("/api/cards/:id/oricard-state", (req, res) => {
@@ -861,26 +867,28 @@ app.put("/api/cards/:id/oricard-state", (req, res) => {
   const card = cards.find((c) => c.id === req.params.id);
   if (!card) return res.status(404).json({ error: "カードが見つかりません" });
 
-  fs.writeFileSync(file, JSON.stringify(req.body));
+  writeFileAtomic(file, JSON.stringify(req.body));
   // 一覧から「描き直せるカード」を判別できるよう、カード側にも印を付ける。
-  card.hasOricardState = true;
-  writeCards(cards);
+  if (!card.hasOricardState) {
+    card.hasOricardState = true;
+    writeCards(cards);
+  }
   res.status(204).end();
 });
 
 // ---- Decks ----
 
 app.get("/api/decks", (req, res) => {
-  const cards = readCards();
+  const cardsById = new Map(readCards().map((c) => [c.id, c]));
   const decks = listDecks()
     .map((d) => ({
       id: d.id,
       name: d.name,
       favorite: Boolean(d.favorite),
       totalCount: d.cards.reduce((sum, c) => sum + c.count, 0),
-      thumbnailUrl: cardImageUrl(cards.find((c) => c.id === d.thumbnailCardId)),
+      thumbnailUrl: cardImageUrl(cardsById.get(d.thumbnailCardId)),
       updatedAt: d.updatedAt,
-      order: typeof d.order === "number" ? d.order : 0,
+      order: orderOf(d),
     }))
     .sort((a, b) => a.order - b.order);
   res.json(decks);
@@ -893,7 +901,8 @@ app.get("/api/decks/:id", (req, res) => {
 });
 
 app.post("/api/decks", (req, res) => {
-  const { id, name, cards, poolIds, thumbnailCardId } = req.body;
+  const { id, cards, poolIds, thumbnailCardId } = req.body;
+  const name = toText(req.body.name);
   if (!name) {
     return res.status(400).json({ error: "デッキ名は必須です" });
   }
@@ -901,12 +910,11 @@ app.post("/api/decks", (req, res) => {
     return res.status(400).json({ error: "cardsは配列である必要があります" });
   }
 
+  const decks = listDecks();
   const deckId =
-    id && ID_PATTERN.test(id) ? id : uniqueId("deck", new Set(listDecks().map((d) => d.id)));
-  const existing = readDeck(deckId);
-  const otherNames = listDecks()
-    .filter((d) => d.id !== deckId)
-    .map((d) => d.name);
+    typeof id === "string" && ID_PATTERN.test(id) ? id : uniqueId("deck", new Set(decks.map((d) => d.id)));
+  const existing = decks.find((d) => d.id === deckId);
+  const otherNames = decks.filter((d) => d.id !== deckId).map((d) => d.name);
   // Silently dropped rather than rejected: a stale thumbnail pointing at a card
   // no longer in the deck shouldn't block saving the rest of the deck.
   const validThumbnail =
@@ -917,7 +925,10 @@ app.post("/api/decks", (req, res) => {
     poolIds: Array.isArray(poolIds) ? poolIds : [],
     cards,
     thumbnailCardId: validThumbnail,
-    order: existing ? existing.order ?? nextDeckOrder() : nextDeckOrder(),
+    // ★は一覧画面(PATCH)でしか変えられず、保存する側の画面は値を知らない。
+    // ここで引き継がないと、デッキを保存するたびに★が外れてしまう。
+    favorite: Boolean(existing && existing.favorite),
+    order: existing && typeof existing.order === "number" ? existing.order : nextDeckOrder(decks),
     updatedAt: new Date().toISOString(),
   };
   writeDeck(deck);
@@ -927,26 +938,28 @@ app.post("/api/decks", (req, res) => {
 app.patch("/api/decks/:id", (req, res) => {
   const deck = readDeck(req.params.id);
   if (!deck) return res.status(404).json({ error: "デッキが見つかりません" });
+  if (req.body.name !== undefined) {
+    const name = toText(req.body.name);
+    if (!name) return res.status(400).json({ error: "デッキ名は必須です" });
+    const otherNames = listDecks().filter((d) => d.id !== deck.id).map((d) => d.name);
+    deck.name = uniqueName(name, otherNames);
+    deck.updatedAt = new Date().toISOString();
+  }
   if (req.body.favorite !== undefined) {
     deck.favorite = Boolean(req.body.favorite);
   }
-  deck.updatedAt = new Date().toISOString();
   writeDeck(deck);
   res.json(deck);
 });
 
 app.post("/api/decks/reorder", (req, res) => {
-  const { order } = req.body;
-  if (!Array.isArray(order)) {
-    return res.status(400).json({ error: "orderは配列である必要があります" });
-  }
-  const decks = listDecks();
-  if (order.length !== decks.length || !order.every((id) => decks.some((d) => d.id === id))) {
-    return res.status(400).json({ error: "orderには全てのデッキIDを過不足なく含めてください" });
-  }
-  const byId = Object.fromEntries(decks.map((d) => [d.id, d]));
-  order.forEach((id, index) => {
-    writeDeck({ ...byId[id], order: index });
+  const decks = listDecks().sort((a, b) => orderOf(a) - orderOf(b));
+  const merged = mergeOrder(decks.map((d) => d.id), req.body.order);
+  if (!merged) return res.status(400).json({ error: "並び順の指定が不正です" });
+  const byId = new Map(decks.map((d) => [d.id, d]));
+  merged.forEach((id, index) => {
+    const deck = byId.get(id);
+    if (deck.order !== index) writeDeck({ ...deck, order: index });
   });
   res.status(204).end();
 });
@@ -972,179 +985,77 @@ app.get("/api/decks/:id/export-zip", (req, res) => {
   if (!deck) return res.status(404).json({ error: "デッキが見つかりません" });
 
   const cardsById = new Map(readCards().map((c) => [c.id, c]));
-
   const zip = new AdmZip();
+  const usedNames = new Set();
   const manifestCards = [];
-  let thumbnailImage = null;
-  for (const entry of deck.cards) {
-    const card = cardsById.get(entry.cardId);
-    if (!card || !card.imageExt) continue; // stale/orphaned reference -- skip, don't fail the whole export
-    const srcImage = path.join(IMAGES_DIR, `${card.id}.${card.imageExt}`);
-    if (!fs.existsSync(srcImage)) continue;
-    const imageName = `${card.id}.${card.imageExt}`;
-    zip.addFile(`images/${imageName}`, fs.readFileSync(srcImage));
-    manifestCards.push({
-      name: card.cardName || "",
-      cost: card.cost,
-      color: card.color || "",
-      parallel: Boolean(card.parallel),
-      type: normalizeCardType(card.type),
-      trigger: normalizeTrigger(card.trigger),
-      rarity: card.rarity || "",
-      ap: typeof card.ap === "number" ? card.ap : null,
-      bp: card.bp || "",
-      attribute: Array.isArray(card.attribute) ? card.attribute : [],
-      generatedEnergy: card.generatedEnergy || "",
-      effect: card.effect || "",
-      count: entry.count,
-      image: imageName,
-    });
-    if (card.id === deck.thumbnailCardId) thumbnailImage = imageName;
+  let thumbnail = null;
+  for (const { cardId, count } of deck.cards) {
+    const entry = addCardToZip(zip, cardsById.get(cardId), usedNames);
+    if (!entry) continue; // stale/orphaned reference -- skip, don't fail the whole export
+    manifestCards.push({ ...entry, count });
+    if (cardId === deck.thumbnailCardId) thumbnail = entry.image;
   }
-
-  const manifest = {
-    deckName: deck.name,
-    thumbnail: thumbnailImage,
-    exportedAt: new Date().toISOString(),
-    cards: manifestCards,
-  };
+  const manifest = { deckName: deck.name, thumbnail, exportedAt: new Date().toISOString(), cards: manifestCards };
   zip.addFile("deck.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n"));
-
-  const filename = `${deck.name}.dvdeck`;
-  res.set({
-    "Content-Type": "application/octet-stream",
-    "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
-  });
-  res.send(zip.toBuffer());
+  sendZip(res, zip, `${deck.name}.dvdeck`);
 });
 
 app.post("/api/decks/import-zip", uploadZip.single("file"), (req, res) => {
   if (!req.file) return res.status(400).json({ error: "ファイルが送信されていません" });
-
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-deck-import-"));
-  try {
-    const zip = new AdmZip(req.file.buffer);
-    zip.extractAllTo(tempDir, true);
-  } catch (err) {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    return res.status(400).json({ error: "エクスポートファイルの読み込みに失敗しました" });
-  }
-
-  try {
-    const manifestFile = path.join(tempDir, "deck.json");
-    if (!fs.existsSync(manifestFile)) {
+  withExtractedZip(req.file.buffer, res, (folder) => {
+    const manifest = readManifest(folder, "deck.json");
+    if (!manifest || !Array.isArray(manifest.cards)) {
       return res.status(400).json({ error: "deck.jsonの形式が不正です" });
     }
-    let manifest;
-    try {
-      manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
-    } catch (err) {
-      return res.status(400).json({ error: "deck.jsonの形式が不正です" });
-    }
-    const manifestCards = Array.isArray(manifest.cards) ? manifest.cards : [];
-    if (manifestCards.length === 0) {
-      return res.status(400).json({ error: "インポートできるカードが見つかりません" });
-    }
-
-    const deckName = (req.body && req.body.name && req.body.name.trim()) || manifest.deckName || "インポートしたデッキ";
-
+    const deckName = toText(req.body.name) || toText(manifest.deckName) || "インポートしたデッキ";
     // A deck can't exist without its cards living in some pool -- give this
     // import a fresh one of its own rather than trying to merge into an
     // existing pool.
-    const pools = readPools();
-    const newPool = {
-      id: uniqueId("pool", new Set(pools.map((p) => p.id))),
-      name: uniqueName(`${deckName} のカード`, pools.map((p) => p.name)),
-      favorite: false,
-      thumbnailCardId: null,
-      createdAt: new Date().toISOString(),
-    };
-    pools.push(newPool);
+    const result = importCardsAsPool(folder, manifest, `${deckName} のカード`);
+    if (!result) return res.status(400).json({ error: "インポートできるカードが見つかりません" });
 
-    const cards = readCards();
-    const takenCardIds = new Set(cards.map((c) => c.id));
-    let order = nextCardOrder(cards);
-    const imagesFolder = path.join(tempDir, "images");
-    const deckCards = [];
-    let thumbnailCardId = null;
-    manifestCards.forEach((item) => {
-      if (!item || !item.image) return;
-      // Same untrusted-manifest sanitizing as importPoolFromFolder above.
-      const imageName = path.basename(item.image);
-      const ext = path.extname(imageName).slice(1).toLowerCase();
-      if (!Object.values(MIME_TO_EXT).includes(ext === "jpeg" ? "jpg" : ext)) return;
-      const srcImage = path.join(imagesFolder, imageName);
-      if (!fs.existsSync(srcImage)) return;
-      const id = uniqueId("card", takenCardIds);
-      takenCardIds.add(id);
-      fs.writeFileSync(path.join(IMAGES_DIR, `${id}.${ext}`), fs.readFileSync(srcImage));
-      cards.push({
-        id,
-        name: defaultNameFromImage(imageName),
-        cardName: (item.name && String(item.name).trim()) || "",
-        cost: item.cost ?? null,
-        color: (item.color && String(item.color).trim()) || "",
-        parallel: Boolean(item.parallel),
-        type: normalizeCardType(item.type),
-        trigger: normalizeTrigger(item.trigger),
-        rarity: (item.rarity && String(item.rarity).trim()) || "",
-        ap: typeof item.ap === "number" ? item.ap : null,
-        bp: item.bp !== undefined && item.bp !== null ? String(item.bp).trim() : "",
-        attribute: normalizeAttribute(item.attribute),
-        generatedEnergy:
-          item.generatedEnergy !== undefined && item.generatedEnergy !== null
-            ? String(item.generatedEnergy).trim()
-            : "",
-        effect: (item.effect && String(item.effect).trim()) || "",
-        poolId: newPool.id,
-        imageExt: ext,
-        order: order++,
-        createdAt: new Date().toISOString(),
-      });
-      const count = Number.isFinite(item.count) && item.count > 0 ? Math.floor(item.count) : 1;
-      deckCards.push({ cardId: id, count });
-      if (manifest.thumbnail && imageName === path.basename(manifest.thumbnail)) {
-        thumbnailCardId = id;
-      }
-    });
-    if (deckCards.length === 0) {
-      return res.status(400).json({ error: "インポートできる画像が見つかりません" });
-    }
-    newPool.thumbnailCardId = thumbnailCardId;
-    writePools(pools);
-    writeCards(cards);
-
-    const existingDecks = listDecks();
-    const otherDeckNames = existingDecks.map((d) => d.name);
+    const decks = listDecks();
     const deck = {
-      id: uniqueId("deck", new Set(existingDecks.map((d) => d.id))),
-      name: uniqueName(deckName, otherDeckNames),
-      poolIds: [newPool.id],
-      cards: deckCards,
-      thumbnailCardId,
-      order: nextDeckOrder(),
+      id: uniqueId("deck", new Set(decks.map((d) => d.id))),
+      name: uniqueName(deckName, decks.map((d) => d.name)),
+      poolIds: [result.pool.id],
+      cards: result.cards.map(({ item, card }) => ({
+        cardId: card.id,
+        count: Number.isFinite(item.count) && item.count >= 1 ? Math.floor(item.count) : 1,
+      })),
+      thumbnailCardId: result.pool.thumbnailCardId,
+      favorite: false,
+      order: nextDeckOrder(decks),
       updatedAt: new Date().toISOString(),
     };
     writeDeck(deck);
-
-    res.status(201).json({ deck, pool: newPool, cardCount: deckCards.length });
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  }
+    res.status(201).json({ deck, pool: result.pool, cardCount: deck.cards.length });
+  });
 });
 
-// Without this, a Multer error (e.g. a file over the configured size limit)
-// falls through to Express's default HTML error page instead of the JSON
-// every client here expects -- res.json() on the client then fails with
-// "Unexpected token '<', "<!DOCTYPE "... is not valid JSON", masking the
-// real "file too large" cause.
-app.use((err, req, res, next) => {
-  if (err instanceof multer.MulterError) {
-    const message = err.code === "LIMIT_FILE_SIZE" ? "ファイルサイズが大きすぎます" : err.message;
-    return res.status(400).json({ error: message });
-  }
-  next(err);
+// ---- エラー応答 ----
+//
+// 画面側は常にJSONを期待しているので、Expressの既定のHTMLエラーページを
+// 返してはいけない(res.json()が「Unexpected token '<'」で失敗し、本当の原因が
+// 分からなくなる)。/api以下の応答は、存在しないパスも含めて全てJSONで返す。
+
+app.use("/api", (req, res) => {
+  res.status(404).json({ error: "見つかりません" });
 });
+
+function sendError(err, res) {
+  if (res.headersSent) return res.end();
+  if (err.code === "LIMIT_FILE_SIZE" || err.type === "entity.too.large") {
+    return res.status(413).json({ error: "ファイルサイズが大きすぎます" });
+  }
+  const status = err instanceof multer.MulterError ? 400 : err.status || 500;
+  if (status < 500) return res.status(status).json({ error: "リクエストの形式が不正です" });
+  console.error(err);
+  const message = err.code === "ENOSPC" ? "ディスクの空き容量が足りません" : "サーバーでエラーが発生しました";
+  res.status(status).json({ error: message });
+}
+
+app.use((err, req, res, next) => sendError(err, res));
 
 // callbackは省略可(通常起動時は使わない)。EADDRINUSE時のように直後に
 // process.exit()する場合は必ずcallback経由で呼ぶこと -- exec()は子プロセスの
@@ -1175,22 +1086,9 @@ const server = app.listen(PORT, "0.0.0.0", () => {
   if (process.pkg) {
     openBrowser(url);
   }
-  // Pre-warms githubPoolMetaCache in the background so the FIRST person to open
-  // "カードプールをインポート" isn't the one stuck waiting on however many tens
-  // of MB the pool-exports/*.dvpool files add up to -- by the time anyone
-  // actually opens that modal, this has usually already finished. Fire-and-
-  // forget: a failure here (offline, GitHub down) just means the first real
-  // request pays the normal cost, same as before this existed.
+  // 起動直後に「カードプールをインポート」を開いても待たされないよう、一覧を
+  // 先に取っておく。失敗しても、開いたときに改めて取りに行くだけなので無視する。
   listGithubPools().catch(() => {});
-  // Keeps refreshing in the background for as long as the server runs (not
-  // just once at startup), so the cache stays warm even if nobody opens the
-  // import modal for a while and a new .dvpool gets pushed to the repo in
-  // the meantime. listGithubPools() itself is cheap on repeat calls (only
-  // re-downloads a .dvpool's manifest when its GitHub blob sha changed), so
-  // this doesn't add meaningful load.
-  setInterval(() => {
-    listGithubPools().catch(() => {});
-  }, 5 * 60 * 1000);
 });
 
 // exeを既に起動した状態(前回のウィンドウを閉じ忘れている、二重にダブルクリック

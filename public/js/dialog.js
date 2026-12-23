@@ -13,144 +13,116 @@
 //
 // Only the topmost currently-visible bound modal reacts to a given keypress,
 // so a nested popup (e.g. the crop popup opened on top of the add-card modal)
-// doesn't also close the one underneath it.
+// doesn't also close the one underneath it. 「一番上」は画面上の実際の重なり順
+// (z-index、同じなら後に書かれた要素)で決めるので、登録する順番は問わない。
 
-// showChoice(message, buttons, opts) — 選択肢が3つ以上ある場合の確認ダイアログ。
-// buttons は [{ label, value, variant }] の配列(variant: "primary" | "danger" | 省略)。
-// Escape/枠外クリックは最初のボタン(＝最も無害な選択肢)の value を返す。
-function showChoice(message, buttons, { wide = false, warning } = {}) {
+// showConfirm / showChoice の共通部分。ボタンの並び(左から右)と、Escape/枠外クリックで
+// 返す値を受け取り、選ばれたボタンの value で解決する。一番右のボタンが主操作で、
+// 開いた直後のフォーカスとEnterの対象になる。
+function openDialog({ message, warning, wide = false, extra, buttons, cancelValue }) {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
     overlay.className = "modal-overlay confirm-overlay";
-
     const card = document.createElement("div");
     card.className = `modal-card confirm-card${wide ? " wide" : ""}`;
 
     const messageEl = document.createElement("p");
     messageEl.className = "confirm-message";
     messageEl.textContent = message;
+    card.appendChild(messageEl);
 
     // 押した結果が広範囲に及ぶ場合の注意書き(赤字)
-    let warningEl = null;
     if (warning) {
-      warningEl = document.createElement("p");
+      const warningEl = document.createElement("p");
       warningEl.className = "confirm-warning";
       warningEl.textContent = warning;
+      card.appendChild(warningEl);
     }
+    if (extra) card.appendChild(extra);
 
     const actions = document.createElement("div");
     actions.className = "nav-links confirm-actions";
-
-    function finish(result) {
-      document.removeEventListener("keydown", onKeydown, true);
-      overlay.remove();
-      resolve(result);
+    for (const { label, value, variant } of buttons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = variant ? `btn ${variant}` : "btn";
+      btn.textContent = label;
+      btn.addEventListener("click", () => finish(value));
+      actions.appendChild(btn);
     }
-    function onKeydown(e) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        finish(buttons[0].value);
-      }
-    }
-
-    buttons.forEach((b) => {
-      const el = document.createElement("button");
-      el.type = "button";
-      el.className = "btn" + (b.variant ? ` ${b.variant}` : "");
-      el.textContent = b.label;
-      el.addEventListener("click", () => finish(b.value));
-      actions.appendChild(el);
-    });
-
-    card.appendChild(messageEl);
-    if (warningEl) card.appendChild(warningEl);
     card.appendChild(actions);
     overlay.appendChild(card);
     document.body.appendChild(overlay);
 
-    // 枠外クリック/Escapeは先頭のボタン(＝キャンセル)扱いにする。
+    function finish(value) {
+      document.removeEventListener("keydown", onKeydown, true);
+      overlay.remove();
+      resolve(value);
+    }
+
+    function onKeydown(e) {
+      // 下にあるモーダルやページ側のキー操作(Escで閉じる・Ctrl+Z等)まで届くと、
+      // 確認ダイアログと一緒にそちらも動いてしまうため、ここで止める。
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        finish(cancelValue);
+      } else if (e.key === "Enter") {
+        // 押しっぱなしのEnterで、開いた瞬間に確定してしまうのを防ぐ。
+        if (e.repeat) {
+          e.preventDefault();
+          return;
+        }
+        // Tabで別のボタン(キャンセル等)に移っているときは、そのボタンが押される
+        // ブラウザ本来の動きに任せる。
+        if (actions.contains(document.activeElement)) return;
+        e.preventDefault();
+        actions.lastElementChild.click();
+      }
+    }
+
     overlay.addEventListener("click", (e) => {
-      if (e.target === overlay) finish(buttons[0].value);
+      if (e.target === overlay) finish(cancelValue);
     });
+    // capture: true なのは、bindModalDismissal()側より先にキーを受け取るため。
     document.addEventListener("keydown", onKeydown, true);
     actions.lastElementChild.focus();
   });
 }
 
-function showConfirm(
+// showChoice(message, buttons, opts) — 選択肢が3つ以上ある場合の確認ダイアログ。
+// buttons は [{ label, value, variant }] の配列(variant: "primary" | "danger" | 省略)。
+// Escape/枠外クリックは最初のボタン(＝最も無害な選択肢)の value を返す。
+function showChoice(message, buttons, { wide = false, warning } = {}) {
+  return openDialog({ message, warning, wide, buttons, cancelValue: buttons[0].value });
+}
+
+// 戻り値は真偽値。checkboxLabel を渡したときだけ { confirmed, checked } になる。
+async function showConfirm(
   message,
   { confirmText = "削除する", cancelText = "キャンセル", danger = true, checkboxLabel, checkboxDefault = false } = {}
 ) {
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "modal-overlay confirm-overlay";
-
-    const card = document.createElement("div");
-    card.className = "modal-card confirm-card";
-
-    const messageEl = document.createElement("p");
-    messageEl.className = "confirm-message";
-    messageEl.textContent = message;
-
-    let checkboxInput = null;
-
-    const actions = document.createElement("div");
-    actions.className = "nav-links confirm-actions";
-
-    const cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "btn";
-    cancelBtn.textContent = cancelText;
-
-    const confirmBtn = document.createElement("button");
-    confirmBtn.type = "button";
-    confirmBtn.className = danger ? "btn danger" : "btn primary";
-    confirmBtn.textContent = confirmText;
-
-    actions.appendChild(cancelBtn);
-    actions.appendChild(confirmBtn);
-    card.appendChild(messageEl);
-    if (checkboxLabel) {
-      const checkboxWrap = document.createElement("label");
-      checkboxWrap.className = "filter-checkbox confirm-checkbox";
-      checkboxInput = document.createElement("input");
-      checkboxInput.type = "checkbox";
-      checkboxInput.checked = checkboxDefault;
-      checkboxWrap.appendChild(checkboxInput);
-      checkboxWrap.appendChild(document.createTextNode(checkboxLabel));
-      card.appendChild(checkboxWrap);
-    }
-    card.appendChild(actions);
-    overlay.appendChild(card);
-    document.body.appendChild(overlay);
-
-    function finish(result) {
-      document.removeEventListener("keydown", onKeydown, true);
-      overlay.remove();
-      resolve(checkboxLabel ? { confirmed: result, checked: checkboxInput.checked } : result);
-    }
-
-    function onKeydown(e) {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        finish(true);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        finish(false);
-      }
-    }
-
-    overlay.addEventListener("click", (e) => {
-      if (e.target === overlay) finish(false);
-    });
-    cancelBtn.addEventListener("click", () => finish(false));
-    confirmBtn.addEventListener("click", () => finish(true));
-
-    // capture: true so an in-flight showConfirm() always wins over any
-    // page-level bindModalDismissal() listener for the same keypress.
-    document.addEventListener("keydown", onKeydown, true);
-    confirmBtn.focus();
+  let checkbox = null;
+  let checkboxWrap = null;
+  if (checkboxLabel) {
+    checkboxWrap = document.createElement("label");
+    checkboxWrap.className = "filter-checkbox confirm-checkbox";
+    checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = checkboxDefault;
+    checkboxWrap.appendChild(checkbox);
+    checkboxWrap.appendChild(document.createTextNode(checkboxLabel));
+  }
+  const confirmed = await openDialog({
+    message,
+    extra: checkboxWrap,
+    buttons: [
+      { label: cancelText, value: false },
+      { label: confirmText, value: true, variant: danger ? "danger" : "primary" },
+    ],
+    cancelValue: false,
   });
+  return checkbox ? { confirmed, checked: checkbox.checked } : confirmed;
 }
 
 // showToast(message, opts) — 画面右下に数秒だけ出る通知。
@@ -183,7 +155,21 @@ function showToast(message, { type = "success", duration = 3200 } = {}) {
   return toast;
 }
 
+// 日本語入力の変換中のキー操作か。変換を確定するEnterや取り消すEscを、
+// 「保存」「閉じる」と取り違えないために使う(Safariは確定のEnterだけ
+// isComposingがfalseになるので、keyCode 229も見る)。
+function isImeKeydown(e) {
+  return e.isComposing || e.keyCode === 229;
+}
+
 const _modalRegistry = [];
+
+function isStackedAbove(a, b) {
+  const zA = Number(getComputedStyle(a).zIndex) || 0;
+  const zB = Number(getComputedStyle(b).zIndex) || 0;
+  if (zA !== zB) return zA > zB;
+  return Boolean(b.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING);
+}
 
 function bindModalDismissal(overlay, { onCancel, onConfirm } = {}) {
   overlay.addEventListener("click", (e) => {
@@ -193,12 +179,11 @@ function bindModalDismissal(overlay, { onCancel, onConfirm } = {}) {
 }
 
 document.addEventListener("keydown", (e) => {
+  if (isImeKeydown(e)) return;
   let top = null;
-  for (let i = _modalRegistry.length - 1; i >= 0; i--) {
-    if (!_modalRegistry[i].overlay.hidden) {
-      top = _modalRegistry[i];
-      break;
-    }
+  for (const entry of _modalRegistry) {
+    if (entry.overlay.hidden) continue;
+    if (!top || isStackedAbove(entry.overlay, top.overlay)) top = entry;
   }
   if (!top) return;
 
@@ -209,6 +194,7 @@ document.addEventListener("keydown", (e) => {
     const tag = e.target.tagName;
     if (tag === "TEXTAREA" || tag === "BUTTON") return;
     e.preventDefault();
+    if (e.repeat) return; // 押しっぱなしで二重に確定しない
     top.onConfirm();
   }
 });

@@ -26,7 +26,7 @@ git管理下に置き、どのPCでこのリポジトリを開いても同じ前
 その後、カード画像そのものを作れるオリカメーカーの統合、デッキ画像の書き出し、
 印刷用ファイルの生成まで広がっている。
 
-## 現在の構成(2026-08-21時点)
+## 現在の構成(2026-12-23時点)
 
 このセクションは**常に現状に合わせて更新する**。ここから下の日付付きセクションは
 「そのとき何をなぜ決めたか」という経緯の記録で、現状と食い違う場合はこちらが正しい。
@@ -61,9 +61,13 @@ deck-viewer/
     ├── builder.html / js/builder.js  デッキ編集
     ├── deck-view.html / js/          デッキの画像出力・印刷
     ├── oricard/                      オリカメーカー(index.html + materials.js)
-    ├── js/api.js                     サーバーAPIへのfetchラッパー
+    ├── js/api.js                     サーバーAPIへのfetchラッパー(失敗はApiErrorを投げる。
+    │                                 画面側で受け止めなかった分は自動で赤いトーストになる)
     ├── js/dialog.js                  showConfirm / showChoice / showToast / bindModalDismissal
-    ├── js/card-render.js             カード1枚分のDOM生成(グリッド/ビルダー共通)
+    ├── js/card-data.js               複数の画面で同じでないといけないデータの扱い(軽減2エナの
+    │                                 判定、マナカーブの集計、種類/トリガーの日本語名など)
+    ├── js/card-filter.js             絞り込みサイドバー(カードプール画面とデッキ編集で共通)
+    ├── js/card-render.js             カード1枚分のDOM生成(ビルダー用)
     ├── js/crop.js                    パン/ズーム式トリミング(CropToolクラス)
     ├── js/sortable.js                ポインタードラッグ並び替え(makeSortable、グリッド対応)
     ├── manifest.webmanifest, sw.js, icons/, js/register-sw.js  PWA
@@ -128,8 +132,8 @@ pool/card/deck いずれも`uniqueId(prefix, takenIds)`で採番する(プロセ
 | キー | 内容 |
 |---|---|
 | `id` | `card-...`。画像ファイル名にもなる |
-| `name` | 識別コード。空欄で保存すると`CARD-001`形式の連番が実際に入る |
-| `cardName` | 実際のカード名(manifestの`name`はここに入る)。表示は`cardName || name` |
+| `name` | **カード番号**(manifestの`code`、無ければ画像ファイル名)。空欄で保存すると`CARD-001`形式の連番が実際に入る。一覧でカードの下に出るのはこちら |
+| `cardName` | 実際のカード名(manifestの`name`はここに入る)。編集画面と検索で使う |
 | `cost` / `ap` | 必要エナジー / 消費AP(数値 or null) |
 | `color` / `rarity` / `bp` / `generatedEnergy` | 自由文字列 |
 | `type` | `character` / `event` / `field` のみ(許可リスト外は空文字に丸める) |
@@ -277,25 +281,32 @@ manifest.jsonだけを差し替え、画像・thumbnail・poolName・releaseに�
 - デッキは`poolIds`(参照するプールIDの配列)・`cards`(`{cardId,count}`)・`order`・
   `favorite` / `thumbnailCardId`を持つ。
 - 名前は`uniqueName()`で重複を避け、衝突すると` (1)`, ` (2)`...が付く。
-- デッキのリネーム・複製に専用APIは無く、`POST /api/decks`(id指定でupsert)を
-  フロント側で使い回している。
+- デッキのリネームは`PATCH /api/decks/:id`、複製は`GET`した内容を`POST /api/decks`で
+  新規作成している(複製の専用APIは無い)。
 
 ### API一覧
 
 | メソッド・パス | 備考 |
 |---|---|
 | `GET /api/version` / `GET /api/latest-release` | 手元のバージョン / GitHubの最新Release(1時間キャッシュ) |
-| `GET/POST/PATCH/DELETE /api/pools(/:id)` | PATCHは`name`/`favorite`/`thumbnailCardId`/`oricardStyle`を部分更新。DELETEは**カスケード**(所属カードのレコードと画像も消す) |
-| `POST /api/pools/reorder` | `{order:[id,...]}` |
+| `GET/POST/PATCH/DELETE /api/pools(/:id)` | PATCHは`name`/`favorite`/`thumbnailCardId`/`oricardStyle`/`oricardApplyToExisting`を部分更新。DELETEは**カスケード**(所属カードのレコードと画像も消す) |
+| `POST /api/pools/reorder` | `{order:[id,...]}`。一部のidだけ渡してもよい(下記) |
 | `GET /api/pools/:id/export-zip` / `POST /api/pools/import-zip` | `.dvpool`の書き出し/取り込み |
 | `GET /api/github-pools` / `POST /api/github-pools/import` | 配布ラインナップの一覧(`pool-exports/index.json`をrawから取得、60秒TTL)とダウンロード取り込み |
 | `GET/POST/PATCH/DELETE /api/cards(/:id)` | GETは`?poolId=`でフィルタ可。DELETEは画像ファイルも消す |
 | `POST /api/cards/:id/image` | multipart。既存画像を差し替え、`imageExt`/`imageUpdatedAt`を更新 |
-| `POST /api/cards/reorder` | 渡したidだけ`order`を0始まりで振り直す(通常は同一プール分だけ渡す) |
+| `POST /api/cards/reorder` | `{order:[id,...]}`。同一プールの分だけ渡す。一部のidだけ渡してもよい(下記) |
 | `GET/PUT /api/cards/:id/oricard-state` | オリカの再編集用の設定。`data/oricard-states/{cardId}.json` |
-| `GET/POST/PATCH/DELETE /api/decks(/:id)` | PATCHは`favorite`のみ。POSTはid指定でupsert |
-| `POST /api/decks/reorder` | `{order:[id,...]}` |
+| `GET/POST/PATCH/DELETE /api/decks(/:id)` | PATCHは`favorite`/`name`。POSTはid指定でupsert(★は保存しても消えない) |
+| `POST /api/decks/reorder` | `{order:[id,...]}`。一部のidだけ渡してもよい(下記) |
 | `GET /api/decks/:id/export-zip` / `POST /api/decks/import-zip` | `.dvdeck`。インポートは参照カードごと新規プールを作って取り込む |
+
+並び替え(`reorder`)は、絞り込み中に見えているものだけを渡してもよい。サーバー側の
+`mergeOrder()`が「渡されたものが今占めている位置」の中だけで並べ替えるので、隠れている
+ものの位置は変わらない。idが重複していれば400。
+
+JSONの保存は必ず`writeFileAtomic()`を通す(別名に書いてからrename。書き込み中に
+落ちても`cards.json`が壊れない)。エラーは全て`{error}`のJSONで返す(`sendError()`)。
 
 アップロードのMulterインスタンスは用途ごとに分ける(カード画像15MB用の`upload`と、
 zip 500MB用の`uploadZip`)。**同じインスタンスを使い回すと上限が共有されて静かに
@@ -417,8 +428,17 @@ v1.1.0のビルド作業で「同じファイル名`deck-viewer-<version>.exe`�
 
 マナカーブ(`drawManaCurve()`)は、デッキ編集画面の統計グラフ(`renderDeckStats()`)と
 同じく「軽減2エナ」を斜線で表す(0エナの棒に積み増し、2エナの棒は上部を斜線に、表記は
-`N +R`/`N -R`)。判定の`isCostReducerCard()`は`builder.js`と`deck-view.js`の両方に
-同じものがあるので、**条件を変えるときは両方そろえること**(2026-10-23、v1.2.3で公開)。
+`N +R`/`N -R`)。判定の`isCostReducerCard()`と集計の`computeManaCurve()`は
+`js/card-data.js`にあり、両方の画面が同じものを使う。
+
+### 未保存の編集内容の受け渡し
+
+デッキ編集画面から来たときは、未保存の内容を`sessionStorage`
+(`deck-export-draft:{deckId}`)で受け取って表示する。**この場合、並び替えても
+サーバーには保存しない**(未保存の編集内容まで勝手に保存されてしまうため)。並び替えた
+結果は受け渡し用のデータに書き、編集画面に戻ったときに反映する。ホームの一覧から直接
+来たときは、並び替えた時点で保存する。受け渡し用のデータは、編集画面に戻ったときと
+ホームを開いたときに消える。
 
 ### 印刷用ファイル
 
@@ -525,13 +545,14 @@ PNGで落とせる(`illustSlotSpec()`/`downloadIllustTemplate()`)。マスク素
 未知のトークンは変換せず残す(素材を足したときに気付けるように)。
 ## はまりどころ(実装時に踏んだバグ、再発防止用)
 
-- **Service WorkerのシェルキャッシュがJS/CSSの変更を握り潰す**: `sw.js`は
-  `CACHE_NAME`(例: `deck-viewer-shell-v2`)をキーにshellファイル(html/css/js)を
-  cache-firstで返す。`public/`配下のJS/CSS/HTMLを変更したら**必ず`sw.js`の
-  `CACHE_NAME`をインクリメントし、`SHELL_FILES`に新規ファイルがあれば追加すること**。
-  やらないと、ブラウザは古いsw.jsのバイト列のままだと判定して再インストールせず、
-  変更が永久に反映されない(実際に`Api.createPool is not a function`という形で
-  発生した)。開発中に動作確認する際は、コンソールで
+- **Service WorkerのシェルキャッシュがJS/CSSの変更を握り潰す(2026-12-23に解消)**:
+  以前の`sw.js`は画面のファイルをcache-first(キャッシュ優先)で返していたため、
+  `CACHE_NAME`を上げ忘れると変更が永久に反映されなかった。今は**network-first**
+  (サーバーにつながればその内容、つながらないときだけキャッシュ)なので、普段の変更で
+  `CACHE_NAME`を上げる必要はない。**`public/`にファイルを増やしたときだけ、
+  `SHELL_FILES`に追加して`CACHE_NAME`を上げること。**
+  古いバージョンのexeを使っていたブラウザには古い`sw.js`が残っているので、
+  更新直後の1回目だけ古い画面が出ることがある。おかしいと思ったら、コンソールで
   `navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>r.unregister()))`
   `caches.keys().then(ks=>ks.forEach(k=>caches.delete(k)))` を実行してから
   リロードすると確実に最新化できる。
@@ -1984,3 +2005,31 @@ Claude(画像認識による見た目の印象)だけを根拠にしており、
 ため)。ビルドしたexe(`dist/deck-viewer-1.1.0/deck-viewer-1.1.0.exe`)も起動確認済み
 (オリカメーカー同梱、バージョン1.1.0)。GitHub Releaseへの反映はまだ行っていない
 (公開は保留中のため)。
+
+## 全体の精査と修正(2026-12-23)
+
+「全体的にバグや変な実装、非効率な部分が残っていないか精査して」という依頼で、サーバーと
+全画面のコードを読み直した。直したもののうち、データに影響しうるもの:
+
+- デッキ編集で保存すると、★お気に入りが外れていた(`POST /api/decks`が`favorite`を
+  書き戻していなかった)。
+- 絞り込み中にカードを並び替えると、隠れているカードと`order`が衝突して並びが崩れた。
+- 並び替えのAPIに同じidを2回渡すと、カードプールが一覧から消えた。
+- エクスポート→インポートで、カード番号がファイル名用に丸められたものに変わることがあった
+  (manifestに`code`を追加して解消。旧バージョンとも相互に読める)。
+- `cards.json`を直接上書きしていたので、書き込み中に落ちると全カードを失う可能性があった。
+- 保存ボタンの連打やEnterの押しっぱなしで、カードやデッキが二重に登録された。
+- 「複数枚追加」が途中で失敗したあと、もう一度「完了」を押すと登録済みの分が重複した。
+- 画像出力画面で並び替えると、未保存の編集内容まで勝手に保存された。
+- 画像が1枚も無い`.dvpool`を取り込むと、空のカードプールができた。
+
+構成の整理: ホームのデッキ/カードプール一覧、カードプール画面とデッキ編集の絞り込みは、
+ほぼ同じコードが2つずつあり片方だけ直る事故のもとだったので、1つずつにまとめた。
+絞り込みや表示の切り替えのたびにサーバーから全カードを取り直すのもやめた。
+
+**検証のやり方**: `server.js`のコピーを別フォルダに置き、`public`だけ本物に
+リンクして別ポートで起動すると、本物の`data/`・`images/`に一切触れずに
+追加・削除・取り込みまで試せる。
+
+**`npm audit fix --omit=dev`は使わないこと**: 開発用のパッケージ(pkg・nodemon)まで
+`node_modules`から消える。`--omit=dev`は`npm audit`(確認だけ)のときに使う。

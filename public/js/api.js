@@ -1,254 +1,239 @@
+// サーバーAPIの呼び出しで起きた失敗。messageはそのまま画面に出せる日本語にする。
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status; // サーバーに繋がらなかった場合は0
+  }
+}
+
+// どこからも受け止められなかった失敗(保存・削除・並び替えなど)を黙って捨てない。
+// 画面が何も反応しないと「成功した」と誤解されるため、必ず通知を出す。
+// ただし、別のページへ移る途中で打ち切られた通信は失敗ではないので出さない。
+let leavingPage = false;
+window.addEventListener("pagehide", () => (leavingPage = true));
+window.addEventListener("pageshow", () => (leavingPage = false));
+window.addEventListener("unhandledrejection", (e) => {
+  if (!(e.reason instanceof ApiError)) return;
+  e.preventDefault();
+  if (!leavingPage) showToast(e.reason.message, { type: "error", duration: 6000 });
+});
+
+// 全てのAPI呼び出しの共通処理。成功ならJSONを返し、失敗(通信できない・エラー応答)は
+// 必ずApiErrorを投げる。サーバーが返したerrorメッセージを優先し、無ければfallbackを使う。
+async function apiRequest(url, { method = "GET", json, form, fallback = "通信に失敗しました" } = {}) {
+  const options = { method };
+  if (json !== undefined) {
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(json);
+  } else if (form) {
+    options.body = form;
+  }
+
+  let res;
+  try {
+    res = await fetch(url, options);
+  } catch (err) {
+    throw new ApiError("サーバーに接続できません。アプリが起動しているか確認してください。", 0);
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError((data && data.error) || fallback, res.status);
+  return data;
+}
+
+function fileForm(file) {
+  const form = new FormData();
+  form.append("file", file);
+  return form;
+}
+
 const Api = {
-  async getVersion() {
-    const res = await fetch("/api/version");
-    return res.json();
+  getVersion() {
+    return apiRequest("/api/version");
   },
 
-  async getLatestRelease() {
-    const res = await fetch("/api/latest-release");
-    if (!res.ok) throw new Error("最新バージョンの確認に失敗しました");
-    return res.json();
+  getLatestRelease() {
+    return apiRequest("/api/latest-release", { fallback: "最新バージョンの確認に失敗しました" });
   },
 
-  async getCards(poolId) {
+  // ---- カード ----
+
+  getCards(poolId) {
     const qs = poolId ? `?poolId=${encodeURIComponent(poolId)}` : "";
-    const res = await fetch(`/api/cards${qs}`);
-    return res.json();
+    return apiRequest(`/api/cards${qs}`, { fallback: "カードの読み込みに失敗しました" });
   },
 
-  async addCard({
-    name,
-    cardName,
-    cost,
-    color,
-    parallel,
-    type,
-    trigger,
-    rarity,
-    ap,
-    bp,
-    attribute,
-    generatedEnergy,
-    effect,
-    unedited,
-    poolId,
-    imageBlob,
-  }) {
+  // fieldsはカードの項目(server.jsのカードレコードと同じキー)。空の項目は送らない。
+  addCard({ poolId, imageBlob, attribute, ...fields }) {
     const form = new FormData();
-    if (name) form.append("name", name);
-    if (cardName) form.append("cardName", cardName);
-    if (cost !== null && cost !== undefined && cost !== "") form.append("cost", cost);
-    if (color) form.append("color", color);
-    if (parallel) form.append("parallel", "true");
-    if (type) form.append("type", type);
-    if (trigger) form.append("trigger", trigger);
-    if (rarity) form.append("rarity", rarity);
-    if (ap !== null && ap !== undefined && ap !== "") form.append("ap", ap);
-    if (bp) form.append("bp", bp);
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === null || value === undefined || value === "" || value === false) continue;
+      form.append(key, String(value));
+    }
     if (attribute && attribute.length > 0) form.append("attribute", JSON.stringify(attribute));
-    if (generatedEnergy) form.append("generatedEnergy", generatedEnergy);
-    if (effect) form.append("effect", effect);
-    if (unedited) form.append("unedited", "true");
     form.append("poolId", poolId);
-    form.append("image", imageBlob, "card.jpg");
-    const res = await fetch("/api/cards", { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "登録に失敗しました");
-    return data;
+    form.append("image", imageBlob, "card");
+    return apiRequest("/api/cards", { method: "POST", form, fallback: "登録に失敗しました" });
   },
 
-  async replaceCardImage(id, imageBlob) {
+  replaceCardImage(id, imageBlob) {
     const form = new FormData();
-    form.append("image", imageBlob, "card.jpg");
-    const res = await fetch(`/api/cards/${encodeURIComponent(id)}/image`, {
+    form.append("image", imageBlob, "card");
+    return apiRequest(`/api/cards/${encodeURIComponent(id)}/image`, {
       method: "POST",
-      body: form,
+      form,
+      fallback: "画像の更新に失敗しました",
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "画像の更新に失敗しました");
-    return data;
   },
 
   // オリカメーカーで作ったカードの「作成時の設定」。カードプールのスタイルを
   // 変えたときに、この設定を読み直して描き直すのに使う。
-  async saveOricardState(id, state) {
-    const res = await fetch(`/api/cards/${encodeURIComponent(id)}/oricard-state`, {
+  saveOricardState(id, state) {
+    return apiRequest(`/api/cards/${encodeURIComponent(id)}/oricard-state`, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(state),
+      json: state,
+      fallback: "作成時の設定の保存に失敗しました",
     });
-    if (!res.ok) throw new Error("作成時の設定の保存に失敗しました");
   },
 
-  async getOricardState(id) {
-    const res = await fetch(`/api/cards/${encodeURIComponent(id)}/oricard-state`);
-    if (!res.ok) return null; // 保存されていない(この機能より前に作られたカード)
-    return res.json();
+  // 設定が保存されていないカード(この機能より前に作られたもの)ではnullを返す。
+  getOricardState(id) {
+    return nullIfNotFound(apiRequest(`/api/cards/${encodeURIComponent(id)}/oricard-state`));
   },
 
-  async updateCard(id, patch) {
-    const res = await fetch(`/api/cards/${encodeURIComponent(id)}`, {
+  updateCard(id, patch) {
+    return apiRequest(`/api/cards/${encodeURIComponent(id)}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
+      json: patch,
+      fallback: "カードの更新に失敗しました",
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "カードの更新に失敗しました");
-    return data;
   },
 
-  async deleteCard(id) {
-    await fetch(`/api/cards/${encodeURIComponent(id)}`, { method: "DELETE" });
+  // 既に消えているもの(別のタブで消した等)の削除は、目的を達しているので成功扱い。
+  deleteCard(id) {
+    return nullIfNotFound(
+      apiRequest(`/api/cards/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        fallback: "カードの削除に失敗しました",
+      })
+    );
   },
 
-  async reorderCards(order) {
-    await fetch("/api/cards/reorder", {
+  reorderCards(order) {
+    return apiRequest("/api/cards/reorder", { method: "POST", json: { order }, fallback: "並び替えに失敗しました" });
+  },
+
+  // ---- カードプール ----
+
+  getPools() {
+    return apiRequest("/api/pools", { fallback: "カードプールの読み込みに失敗しました" });
+  },
+
+  createPool(name) {
+    return apiRequest("/api/pools", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ order }),
+      json: { name },
+      fallback: "カードプールの作成に失敗しました",
     });
   },
 
-  async getPools() {
-    const res = await fetch("/api/pools");
-    return res.json();
-  },
-
-  async createPool(name) {
-    const res = await fetch("/api/pools", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "カードプールの作成に失敗しました");
-    return data;
-  },
-
-  async updatePool(id, patch) {
-    const res = await fetch(`/api/pools/${encodeURIComponent(id)}`, {
+  updatePool(id, patch) {
+    return apiRequest(`/api/pools/${encodeURIComponent(id)}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
+      json: patch,
+      fallback: "カードプールの更新に失敗しました",
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "カードプールの更新に失敗しました");
-    return data;
   },
 
-  async renamePool(id, name) {
+  renamePool(id, name) {
     return Api.updatePool(id, { name });
   },
 
-  async deletePool(id) {
-    await fetch(`/api/pools/${encodeURIComponent(id)}`, { method: "DELETE" });
+  deletePool(id) {
+    return nullIfNotFound(
+      apiRequest(`/api/pools/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        fallback: "カードプールの削除に失敗しました",
+      })
+    );
   },
 
-  async reorderPools(order) {
-    await fetch("/api/pools/reorder", {
+  reorderPools(order) {
+    return apiRequest("/api/pools/reorder", { method: "POST", json: { order }, fallback: "並び替えに失敗しました" });
+  },
+
+  getGithubPools() {
+    return apiRequest("/api/github-pools", { fallback: "GitHubからの取得に失敗しました" });
+  },
+
+  importGithubPool(fileName) {
+    return apiRequest("/api/github-pools/import", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ order }),
+      json: { fileName },
+      fallback: "インポートに失敗しました",
     });
-  },
-
-  async startAutoFillInfo(poolId, overwrite) {
-    const res = await fetch(`/api/pools/${encodeURIComponent(poolId)}/auto-fill-info`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ overwrite }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "実行に失敗しました");
-    return data;
-  },
-
-  async getGithubPools() {
-    const res = await fetch("/api/github-pools");
-    return res.json();
-  },
-
-  async importGithubPool(fileName, name) {
-    const res = await fetch("/api/github-pools/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fileName, name }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "インポートに失敗しました");
-    return data;
   },
 
   exportPoolZipUrl(poolId) {
     return `/api/pools/${encodeURIComponent(poolId)}/export-zip`;
   },
 
-  async importPoolZip(file) {
-    const form = new FormData();
-    form.append("file", file);
-    const res = await fetch("/api/pools/import-zip", { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "インポートに失敗しました");
-    return data;
-  },
-
-  async getDecks() {
-    const res = await fetch("/api/decks");
-    return res.json();
-  },
-
-  async getDeck(id) {
-    const res = await fetch(`/api/decks/${encodeURIComponent(id)}`);
-    if (!res.ok) return null;
-    return res.json();
-  },
-
-  async saveDeck(deck) {
-    const res = await fetch("/api/decks", {
+  importPoolZip(file) {
+    return apiRequest("/api/pools/import-zip", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(deck),
+      form: fileForm(file),
+      fallback: "インポートに失敗しました",
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "保存に失敗しました");
-    return data;
   },
 
-  async updateDeck(id, patch) {
-    const res = await fetch(`/api/decks/${encodeURIComponent(id)}`, {
+  // ---- デッキ ----
+
+  getDecks() {
+    return apiRequest("/api/decks", { fallback: "デッキの読み込みに失敗しました" });
+  },
+
+  // 存在しないデッキではnullを返す。
+  getDeck(id) {
+    return nullIfNotFound(
+      apiRequest(`/api/decks/${encodeURIComponent(id)}`, { fallback: "デッキの読み込みに失敗しました" })
+    );
+  },
+
+  saveDeck(deck) {
+    return apiRequest("/api/decks", { method: "POST", json: deck, fallback: "保存に失敗しました" });
+  },
+
+  updateDeck(id, patch) {
+    return apiRequest(`/api/decks/${encodeURIComponent(id)}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
+      json: patch,
+      fallback: "デッキの更新に失敗しました",
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "デッキの更新に失敗しました");
-    return data;
   },
 
-  async deleteDeck(id) {
-    await fetch(`/api/decks/${encodeURIComponent(id)}`, { method: "DELETE" });
+  deleteDeck(id) {
+    return nullIfNotFound(
+      apiRequest(`/api/decks/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        fallback: "デッキの削除に失敗しました",
+      })
+    );
   },
 
-  async reorderDecks(order) {
-    await fetch("/api/decks/reorder", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ order }),
-    });
+  reorderDecks(order) {
+    return apiRequest("/api/decks/reorder", { method: "POST", json: { order }, fallback: "並び替えに失敗しました" });
   },
 
   exportDeckZipUrl(deckId) {
     return `/api/decks/${encodeURIComponent(deckId)}/export-zip`;
   },
 
-  async importDeckZip(file, name) {
-    const form = new FormData();
-    form.append("file", file);
-    if (name) form.append("name", name);
-    const res = await fetch("/api/decks/import-zip", { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "インポートに失敗しました");
-    return data;
+  importDeckZip(file) {
+    return apiRequest("/api/decks/import-zip", {
+      method: "POST",
+      form: fileForm(file),
+      fallback: "インポートに失敗しました",
+    });
   },
 
   // 画像を差し替えてもファイル名は変わらないので、そのままだとブラウザが
@@ -259,3 +244,14 @@ const Api = {
     return card.imageUpdatedAt ? `${base}?v=${card.imageUpdatedAt}` : base;
   },
 };
+
+// 「無い」ことが正常にありうる呼び出しで、404だけをnullとして扱う。
+// (通信エラーまでnullにすると「存在しない」と区別できなくなる)
+async function nullIfNotFound(promise) {
+  try {
+    return await promise;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
+}

@@ -183,13 +183,6 @@ function roundedRectPath(context, x, y, w, h, r) {
   context.closePath();
 }
 
-// "軽減2エナ"(盤面が空なら手札で必要エナジー-2になる必要エナジー2のカード)の判定。
-// builder.jsのisCostReducerCard()と同じ条件に保つこと(統計グラフと画像出力で
-// マナカーブの見え方を揃えるため)。
-function isCostReducerCard(card) {
-  return card.cost === 2 && typeof card.effect === "string" && card.effect.includes("必要エナジーを2減らす");
-}
-
 // CSSの.stats-mana-bar-hatched(repeating-linear-gradient 45deg、3px線/7px周期)と
 // 同じ見た目の斜線を、現在のclip範囲内に描く。
 function fillHatch(context, x, y, w, h) {
@@ -210,25 +203,13 @@ function fillHatch(context, x, y, w, h) {
 }
 
 function drawManaCurve(context, x, y, w, h) {
-  const buckets = new Array(9).fill(0); // costs 0..7, 8 = "8+"
-  let reducedCount = 0;
-  for (const cardId of cardOrder) {
-    const card = cardById[cardId];
-    if (!card || card.cost === null || card.cost === undefined) continue;
-    const n = cardCounts[cardId] || 0;
-    buckets[Math.min(card.cost, 8)] += n;
-    if (isCostReducerCard(card)) reducedCount += n;
-  }
-  // builder.jsのrenderDeckStats()と同じ表現: 必要エナジー0の棒は軽減2エナの枚数分
-  // だけ上に斜線で積み増す(スケールもそれ込み)。必要エナジー2の棒は元々軽減2エナを
-  // 含んだ数なので高さは変えず、上側のその枚数分を斜線にする。
-  const totals = buckets.map((count, i) => (i === 0 ? count + reducedCount : count));
-  const max = Math.max(1, ...totals);
+  const curve = computeManaCurve(cardOrder.map((cardId) => [cardById[cardId], cardCounts[cardId] || 0]));
+  const max = Math.max(1, ...curve.map((bar) => bar.total));
   const countLabelSize = Math.max(9, h * 0.14);
   const axisLabelSize = Math.max(9, h * 0.14);
   const barAreaH = h - countLabelSize - axisLabelSize - 6;
   const barGap = 4;
-  const barW = (w - barGap * (buckets.length - 1)) / buckets.length;
+  const barW = (w - barGap * (curve.length - 1)) / curve.length;
 
   const barGrad = context.createLinearGradient(0, y, 0, y + h);
   barGrad.addColorStop(0, ACCENT_2);
@@ -237,38 +218,33 @@ function drawManaCurve(context, x, y, w, h) {
   context.textAlign = "center";
   context.textBaseline = "top";
 
-  buckets.forEach((count, i) => {
-    const total = totals[i];
+  curve.forEach(({ label, countLabel, total, hatched }, i) => {
     const barH = Math.max((total / max) * barAreaH, total > 0 ? 2 : 0);
     const bx = x + i * (barW + barGap);
     const by = y + countLabelSize + 2 + (barAreaH - barH);
     const cx = bx + barW / 2;
 
-    let label = count > 0 ? String(count) : "";
-    if (reducedCount > 0 && i === 0) label = `${count} +${reducedCount}`;
-    else if (reducedCount > 0 && i === 2) label = `${count} -${reducedCount}`;
     context.fillStyle = TEXT_COLOR;
     context.font = `bold ${countLabelSize}px ${FONT_STACK}`;
-    context.fillText(label, cx, y);
+    context.fillText(countLabel, cx, y);
 
     if (barH > 0) {
       context.fillStyle = barGrad;
       roundedRectPath(context, bx, by, barW, barH, Math.min(3, barW / 2));
       context.fill();
-      const hatchCount = reducedCount > 0 && (i === 0 || i === 2) ? Math.min(reducedCount, total) : 0;
-      if (hatchCount > 0) {
+      if (hatched > 0) {
         // 角丸の内側に収めるため、棒の形でclipしてから上側だけ斜線を重ねる。
         context.save();
         roundedRectPath(context, bx, by, barW, barH, Math.min(3, barW / 2));
         context.clip();
-        fillHatch(context, bx, by, barW, barH * (hatchCount / total));
+        fillHatch(context, bx, by, barW, barH * (hatched / total));
         context.restore();
       }
     }
 
     context.fillStyle = MUTED_COLOR;
     context.font = `600 ${axisLabelSize}px ${FONT_STACK}`;
-    context.fillText(i === 8 ? "8+" : String(i), cx, y + countLabelSize + 2 + barAreaH + 3);
+    context.fillText(label, cx, y + countLabelSize + 2 + barAreaH + 3);
   });
 }
 
@@ -559,6 +535,7 @@ function hitTestCard(x, y) {
 }
 
 canvas.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0 || dragState) return;
   const p = canvasPointFromEvent(e);
   const hit = hitTestCard(p.x, p.y);
   if (!hit) return;
@@ -651,15 +628,28 @@ canvas.addEventListener("pointerup", async (e) => {
   }
 });
 
+// タッチ操作がスクロールとして扱われた等で、ブラウザがドラッグを打ち切った場合。
+// ドラッグ中に入れ替わった分は元に戻さず、そこで離したものとして扱う。
+canvas.addEventListener("pointercancel", (e) => {
+  if (!dragState || e.pointerId !== dragState.pointerId) return;
+  const wasDragging = dragState.dragging;
+  dragState = null;
+  canvas.style.cursor = "grab";
+  ensureAnimating();
+  if (wasDragging) persistOrder();
+});
+
+// 並び替えた結果を残す。デッキ編集画面から来ているときは、未保存の編集内容ごと勝手に
+// 保存してしまわないよう、受け渡し用のデータだけを書き換える(編集画面に戻ると反映され、
+// 保存するかどうかはそちらで決める)。一覧から直接来たときはそのまま保存する。
 async function persistOrder() {
-  const cards = cardOrder.map((cardId) => ({ cardId, count: cardCounts[cardId] }));
-  await Api.saveDeck({
-    id: deck.id,
-    name: deck.name,
-    cards,
-    poolIds: deck.poolIds || [],
-    thumbnailCardId: deck.thumbnailCardId || null,
-  });
+  deck.cards = cardOrder.map((cardId) => ({ cardId, count: cardCounts[cardId] }));
+  const { name, cards, poolIds, thumbnailCardId } = deck;
+  if (hasDraft) {
+    sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ name, cards, poolIds, thumbnailCardId }));
+  } else {
+    await Api.saveDeck({ id: deck.id, name, cards, poolIds, thumbnailCardId });
+  }
 }
 
 // ---- Print (multi-page TIFF sheets for physically cutting out proxies) ----
@@ -766,7 +756,7 @@ function renderPrintPage(pageCardIds, cardW, cardH, geo) {
 }
 
 // ---- Print size calibration ----
-// A printer's actual output size can drift from the theoretical 250 DPI
+// A printer's actual output size can drift from the theoretical one
 // (driver scaling, "fit to page", margins, etc.), so instead of trusting
 // pixel math alone, the user can print a reference rectangle of a known
 // nominal size, measure the real printed result with a ruler, and save the
@@ -1038,13 +1028,13 @@ function downloadBlob(blob, filename) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  // すぐ破棄すると、保存が始まる前に消えてダウンロードが失敗することがある。
+  setTimeout(() => URL.revokeObjectURL(url), 10 * 1000);
 }
 
 // Print output is only ever exactly right if the user has calibrated for
 // their specific printer/driver; warn once (skippable) before the first
-// uncalibrated print of a session, rather than silently using the
-// uncorrected 620x866 fallback.
+// uncalibrated print, rather than silently using the uncorrected size.
 const SKIP_CALIBRATION_WARNING_KEY = "deck-viewer-skip-calibration-warning";
 
 async function maybeWarnAboutMissingCalibration(format) {
@@ -1150,7 +1140,7 @@ async function runPrint() {
       blob = await canvasToPng(pageCanvas, geo.dpi);
     }
     downloadBlob(blob, deck.name + "-" + String(p + 1).padStart(2, "0") + ext);
-    // Small pause between triggered downloads so the browser doesn t treat
+    // Small pause between triggered downloads so the browser doesn't treat
     // them as a rapid-fire multi-download popup and block the later ones.
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
@@ -1186,9 +1176,13 @@ async function openPrintOptions() {
   printOptionsModal.hidden = false;
 }
 
+const printRunBtn = document.getElementById("print-options-run-btn");
+
 function closePrintOptions() {
+  if (printRunBtn.disabled) return; // 書き出し中は閉じない
   printOptionsModal.hidden = true;
 }
+bindModalDismissal(printOptionsModal, { onCancel: closePrintOptions, onConfirm: () => printRunBtn.click() });
 
 document.getElementById("print-options-close-btn").addEventListener("click", closePrintOptions);
 document.getElementById("print-options-cancel-btn").addEventListener("click", closePrintOptions);
@@ -1199,19 +1193,19 @@ document.querySelectorAll('input[name="print-format"]').forEach((el) => {
   el.addEventListener("change", refreshPrintEstimate);
 });
 
-document.getElementById("print-options-run-btn").addEventListener("click", async () => {
-  const runBtn = document.getElementById("print-options-run-btn");
+printRunBtn.addEventListener("click", async () => {
   if (!(await maybeWarnAboutMissingCalibration(selectedPrintFormat()))) return;
-  runBtn.disabled = true;
+  printRunBtn.disabled = true;
+  let failed = false;
   try {
     await runPrint();
-    closePrintOptions();
   } catch (err) {
+    failed = true;
     printOptionsStatus.textContent = err.message;
     printOptionsStatus.className = "status-message error";
-  } finally {
-    runBtn.disabled = false;
   }
+  printRunBtn.disabled = false;
+  if (!failed) closePrintOptions();
 });
 
 const printSelectBtn = document.getElementById("print-select-btn");
@@ -1434,13 +1428,8 @@ document.getElementById("download-btn").addEventListener("click", () => {
     renderFrame();
   }
   canvas.toBlob((blob) => {
-    if (!blob) return;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${(deck && deck.name) || "deck"}.png`;
-    a.click();
-    URL.revokeObjectURL(url);
+    if (blob) downloadBlob(blob, `${(deck && deck.name) || "deck"}.png`);
+    else showToast("画像の書き出しに失敗しました", { type: "error" });
   }, "image/png");
   // toBlob はこの時点のカンバスを写し取るので、すぐ戻して問題ない
   if (restoreSelectMode) {
@@ -1449,46 +1438,40 @@ document.getElementById("download-btn").addEventListener("click", () => {
   }
 });
 
-document.getElementById("back-to-edit-btn").addEventListener("click", () => {
-  if (history.length > 1) {
+// 来た画面(デッキ編集 / ホームの一覧)に戻る。
+const backBtn = document.getElementById("back-to-edit-btn");
+const referrer = document.referrer ? new URL(document.referrer) : null;
+const cameFromApp = Boolean(referrer) && referrer.origin === location.origin;
+if (cameFromApp && /\/(index\.html)?$/.test(referrer.pathname)) backBtn.textContent = "一覧に戻る";
+backBtn.addEventListener("click", () => {
+  if (cameFromApp && history.length > 1) {
     history.back();
-  } else if (deckId) {
-    location.href = `builder.html?id=${encodeURIComponent(deckId)}`;
   } else {
-    location.href = "index.html";
+    location.href = deckId ? `builder.html?id=${encodeURIComponent(deckId)}` : "index.html";
   }
 });
+
+// デッキ編集画面の「画像を出力」から来た場合の、未保存の変更を含む編集内容。
+// サーバーに保存されている内容より優先する。読み込み直しても・編集画面に戻っても
+// 使えるように、ここでは消さない(編集画面に戻ったとき・ホームを開いたときに消える)。
+const DRAFT_KEY = `${EXPORT_DRAFT_PREFIX}${deckId}`;
+let hasDraft = false;
 
 async function init() {
   if (!deckId) return;
 
-  // If we got here from the "画像を出力" button on the edit screen, prefer
-  // its stashed in-memory (possibly unsaved) state over whatever's on the
-  // server — that's the whole point of exporting from there.
-  const draftKey = `deck-export-draft:${deckId}`;
-  const draftRaw = sessionStorage.getItem(draftKey);
-  let draft = null;
-  if (draftRaw) {
-    sessionStorage.removeItem(draftKey);
-    try {
-      draft = JSON.parse(draftRaw);
-    } catch (err) {
-      draft = null;
-    }
-  }
-
+  const draftRaw = sessionStorage.getItem(DRAFT_KEY);
   const [savedDeck, cards] = await Promise.all([Api.getDeck(deckId), Api.getCards()]);
-  if (!savedDeck && !draft) return;
-
-  deck = draft
-    ? {
-        id: deckId,
-        name: draft.name,
-        cards: draft.cards,
-        poolIds: draft.poolIds,
-        thumbnailCardId: draft.thumbnailCardId,
-      }
-    : savedDeck;
+  if (draftRaw) {
+    hasDraft = true;
+    const draft = JSON.parse(draftRaw);
+    deck = { id: deckId, ...draft, name: draft.name || "無題のデッキ" };
+  } else if (savedDeck) {
+    deck = savedDeck;
+  } else {
+    showToast("デッキが見つかりません", { type: "error" });
+    return;
+  }
 
   cardById = Object.fromEntries(cards.map((c) => [c.id, c]));
   cardOrder = deck.cards.map((entry) => entry.cardId);
