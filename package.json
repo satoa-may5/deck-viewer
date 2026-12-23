@@ -20,8 +20,7 @@
   },
   "pkg": {
     "assets": [
-      "public/**/*",
-      "tools/**/*"
+      "public/**/*"
     ]
   }
 }
